@@ -242,8 +242,9 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
           const newestValid = data.history.find((h) => h && h.digest);
 
           /* Sync latest completed episode from DB if cache is missing or stale */
+          let isStaleOrMissing = false;
           if (newestValid && newestValid.digest) {
-            const isStaleOrMissing =
+            isStaleOrMissing =
               !cached?.digest ||
               !cached?.episodeDate ||
               newestValid.episodeDate > cached.episodeDate ||
@@ -270,7 +271,7 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
           }
 
           /* If DB has updated videoId for the active episode, sync it strictly */
-          const currentViewingDate = isStaleOrMissing
+          const currentViewingDate = isStaleOrMissing && newestValid
             ? newestValid.episodeDate
             : (selectedDate || newestValid?.episodeDate || todayStr);
 
@@ -610,16 +611,14 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
     /* Manual trigger only via buttons */
   }, [digest, hasAttempted, loading, fetchDigest]);
 
-  /** Trigger immediate fetch/check for newer episode or refresh current episode */
+  /** Trigger immediate fetch/check for newer episode (checks Supabase cache first; generates only if not yet published) */
   const handleCheckNewer = useCallback((forcedDate = null) => {
     stopPolling();
     setError(null);
     setDigest(null);
     const validForced = typeof forcedDate === 'string' ? forcedDate : null;
-    const activeDate = validForced || videoInfo?.episodeDate || selectedDate;
-    const target = (activeDate && activeDate !== todayStr) ? activeDate : null;
-    fetchDigest(isAdmin ? true : false, target);
-  }, [fetchDigest, videoInfo?.episodeDate, selectedDate, todayStr, isAdmin]);
+    fetchDigest(false, validForced);
+  }, [fetchDigest]);
 
   /* Try to get track record for the guest */
   const trackRecord = digest?.guest ? getGuestTrackRecord(digest.guest) : null;

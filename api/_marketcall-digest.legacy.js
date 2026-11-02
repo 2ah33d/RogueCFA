@@ -825,7 +825,9 @@ async function callGemini(key, systemPrompt, userPrompt) {
 async function callClaude(key, systemPrompt, userPrompt) {
   const models = [
     'claude-haiku-5-5',
+    'claude-haiku-4-5-20251001',
     'claude-sonnet-5',
+    'claude-sonnet-4-5-20250929',
     'claude-3-5-sonnet-latest',
     'claude-3-5-haiku-latest',
     'claude-3-haiku-20240307',

@@ -152,9 +152,13 @@ export default async function handler(req, res) {
     if (provider === 'claude' || provider === 'anthropic' || process.env.ANTHROPIC_API_KEY) {
       const models = [
         'claude-haiku-5-5',
+        'claude-haiku-4-5-20251001',
+        'claude-haiku-4-5',
         'claude-sonnet-5',
-        'claude-3-5-sonnet-latest',
+        'claude-sonnet-4-5-20250929',
         'claude-3-5-haiku-latest',
+        'claude-3-5-haiku-20241022',
+        'claude-3-5-sonnet-latest',
         'claude-3-haiku-20240307',
       ];
       let lastErr = null;

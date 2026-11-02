@@ -598,5 +598,34 @@ test('sanitizeDigestResult detects caller under-extraction when transcript has c
   assert.ok(result._warnings.some((w) => w.includes('Under-extraction warning')), 'Should flag caller under-extraction warning');
 });
 
+test('VALID_CLAUDE_MODELS preserves claude-haiku-5-5 and claude-sonnet-5 as primary Anthropic model IDs', async () => {
+  const { VALID_CLAUDE_MODELS } = await import('../api/_pipeline.js');
+  assert.ok(Array.isArray(VALID_CLAUDE_MODELS) && VALID_CLAUDE_MODELS.length > 0);
+  assert.equal(VALID_CLAUDE_MODELS[0], 'claude-haiku-5-5', 'Primary model must be claude-haiku-5-5');
+  assert.ok(VALID_CLAUDE_MODELS.includes('claude-sonnet-5'), 'Must include claude-sonnet-5');
+  assert.ok(VALID_CLAUDE_MODELS.includes('claude-haiku-4-5-20251001'), 'Must include claude-haiku-4-5-20251001');
+  assert.ok(VALID_CLAUDE_MODELS.includes('claude-haiku-4-5'), 'Must include claude-haiku-4-5');
+});
+
+test('getLatestMarketCallDateStr and broadcast live/weekend guards handle 12:00-1:00 PM ET live window and DST', async () => {
+  const { getLatestMarketCallDateStr, isWeekendDateStr, isBroadcastCurrentlyLiveET } = await import('../api/_pipeline.js');
+
+  // Monday Nov 2, 2026 at 17:25 UTC = 12:25 PM EST (show is still airing live on TV, not finished yet)
+  const duringShowMonday = new Date('2026-11-02T17:25:00Z');
+  assert.equal(getLatestMarketCallDateStr(duringShowMonday), '2026-10-30', 'At 12:25 PM EST on Monday, latest completed broadcast is Friday Oct 30');
+  assert.equal(isBroadcastCurrentlyLiveET('2026-11-02', duringShowMonday), true, '12:25 PM EST on Monday must be detected as currently airing live');
+
+  // Monday Nov 2, 2026 at 18:01 UTC = 1:01 PM EST (show has finished airing, Modal audio uploaded)
+  const afterShowMonday = new Date('2026-11-02T18:01:00Z');
+  assert.equal(getLatestMarketCallDateStr(afterShowMonday), '2026-11-02', 'At 1:01 PM EST on Monday, latest broadcast is today Nov 2');
+  assert.equal(isBroadcastCurrentlyLiveET('2026-11-02', afterShowMonday), false, '1:01 PM EST is no longer airing live');
+
+  // Weekend checks
+  assert.equal(isWeekendDateStr('2026-11-01'), true, 'Sunday Nov 1 is a weekend');
+  assert.equal(isWeekendDateStr('2026-10-31'), true, 'Saturday Oct 31 is a weekend');
+  assert.equal(isWeekendDateStr('2026-11-02'), false, 'Monday Nov 2 is a weekday');
+});
+
+
 
 

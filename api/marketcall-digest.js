@@ -18,6 +18,8 @@ import {
   callLLM,
   extractJSON,
   getLatestMarketCallDateStr,
+  isWeekendDateStr,
+  isBroadcastCurrentlyLiveET,
   findRecentMarketCallVideos,
   findMatchingYtVideo,
   parseDateFromTitle,
@@ -71,7 +73,7 @@ export default async function handler(req, res) {
   } = req.body || {};
 
   const youtubeKey = bodyYoutubeKey || process.env.CRON_YOUTUBE_KEY || process.env.VITE_YOUTUBE_KEY || process.env.YOUTUBE_KEY || '';
-  const groqKey = bodyGroqKey || process.env.CRON_GROQ_KEY || process.env.VITE_GROQ_KEY || process.env.GROQ_KEY || '';
+  const groqKey = bodyGroqKey || process.env.CRON_GROQ_KEY || process.env.GROQ_API_KEY || process.env.VITE_GROQ_KEY || process.env.GROQ_KEY || '';
 
   let provider, llmKey;
   if (bodyLlmKey && bodyLlmKey.trim()) {
@@ -80,8 +82,8 @@ export default async function handler(req, res) {
   } else {
     provider = process.env.CRON_LLM_PROVIDER || process.env.LLM_PROVIDER || 'claude';
     llmKey = provider === 'groq'
-      ? (process.env.CRON_GROQ_KEY || process.env.CRON_LLM_KEY || process.env.LLM_KEY)
-      : (process.env.ANTHROPIC_API_KEY || process.env.CRON_LLM_KEY || process.env.LLM_KEY || '');
+      ? (process.env.CRON_GROQ_KEY || process.env.GROQ_API_KEY || process.env.CRON_LLM_KEY || process.env.LLM_KEY)
+      : (process.env.ANTHROPIC_API_KEY || process.env.CRON_LLM_KEY || process.env.LLM_KEY || process.env.GEMINI_API_KEY || '');
   }
 
   try {
@@ -157,10 +159,25 @@ export default async function handler(req, res) {
       ? rawDate
       : getLatestMarketCallDateStr();
 
+    if (isWeekendDateStr(targetDateStr)) {
+      return res.status(200).json({
+        error: 'no_episode',
+        message: `BNN Bloomberg Market Call only airs Monday through Friday (12:00 PM – 1:00 PM ET). No broadcast aired on weekend date ${targetDateStr}.`,
+      });
+    }
+
+    if (isBroadcastCurrentlyLiveET(targetDateStr)) {
+      return res.status(200).json({
+        error: 'no_transcript',
+        message: `Today's BNN Market Call broadcast (${targetDateStr}) is currently airing live (12:00 PM – 1:00 PM ET). Live audio capture and AI digest synthesis will complete automatically around 1:02 PM ET.`,
+      });
+    }
+
     const latestValidBroadcastDate = getLatestMarketCallDateStr();
     if (targetDateStr > latestValidBroadcastDate) {
-      return res.status(400).json({
-        error: `Market Call episode for ${targetDateStr} has not aired yet. Broadcasts air Mon-Fri at 12:00 PM EST (9:00 AM PST).`,
+      return res.status(200).json({
+        error: 'no_episode',
+        message: `Market Call episode for ${targetDateStr} has not finished airing yet. Broadcasts air Mon–Fri from 12:00 PM to 1:00 PM ET (9:00 AM – 10:00 AM PT).`,
       });
     }
 

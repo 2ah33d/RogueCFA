@@ -98,7 +98,20 @@ export function buildShortlists(episodes = [], windowDays = 7) {
     return { buyHoldCandidates: [], sellCandidates: [] };
   }
 
-  const cutoff = new Date(Date.now() - (windowDays + 1) * 86_400_000).setHours(0, 0, 0, 0);
+  // Anchor the rolling window to the newest episode date in the dataset (or Date.now() if none)
+  let referenceTime = 0;
+  for (const ep of episodes) {
+    const dStr = ep?.episodeDate || ep?.air_date || ep?.date;
+    if (dStr) {
+      const ts = new Date(dStr).getTime();
+      if (!Number.isNaN(ts) && ts > referenceTime) {
+        referenceTime = ts;
+      }
+    }
+  }
+  if (!referenceTime) referenceTime = Date.now();
+
+  const cutoff = new Date(referenceTime - (windowDays + 1) * 86_400_000).setHours(0, 0, 0, 0);
   const tickerAgg = {};
 
   for (const episode of episodes) {

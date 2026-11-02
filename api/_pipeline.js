@@ -20,9 +20,10 @@ export function getLatestMarketCallDateStr(d = new Date()) {
 
   const dateObj = new Date(Date.UTC(year, month - 1, day));
   
-  /* BNN Market Call airs Mon-Fri at 12:00 PM EST (9:00 AM PST).
-     Before 12:00 PM EST on any day, today's show HAS NOT AIRED YET -> latest broadcast is previous day! */
-  if (hour < 12) {
+  /* BNN Market Call airs live Mon-Fri from 12:00 PM to 1:00 PM ET (9:00 AM - 10:00 AM PT).
+     Before 1:00 PM ET (hour < 13) on any day, today's show has either not started or is still airing live on TV
+     (Modal live audio capture finishes at ~1:00:50 PM ET) -> latest completed broadcast is previous trading day! */
+  if (hour < 13) {
     dateObj.setUTCDate(dateObj.getUTCDate() - 1);
   }
 
@@ -33,6 +34,29 @@ export function getLatestMarketCallDateStr(d = new Date()) {
     dateObj.setUTCDate(dateObj.getUTCDate() - 2);
   }
   return dateObj.toISOString().split('T')[0];
+}
+
+/**
+ * Checks whether a YYYY-MM-DD date string falls on a weekend (Saturday or Sunday).
+ */
+export function isWeekendDateStr(dateStr) {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const d = new Date(`${dateStr}T12:00:00Z`);
+  const day = d.getUTCDay();
+  return day === 0 || day === 6;
+}
+
+/**
+ * Checks if today's live Market Call broadcast (12:00 PM - 1:00 PM ET) is currently airing live right now.
+ */
+export function isBroadcastCurrentlyLiveET(targetDateStr, d = new Date()) {
+  const options = { timeZone: 'America/Toronto', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false };
+  const parts = new Intl.DateTimeFormat('en-CA', options).formatToParts(d);
+  const getPart = (type) => parts.find(p => p.type === type)?.value;
+  const todayEt = `${getPart('year')}-${getPart('month')}-${getPart('day')}`;
+  const hour = parseInt(getPart('hour'), 10);
+  if (targetDateStr && targetDateStr !== todayEt) return false;
+  return !isWeekendDateStr(todayEt) && hour === 12;
 }
 
 /* ════════════════════════════════════════════════════════════════
@@ -2154,13 +2178,26 @@ export async function synthesizeCompleteDigest({
    LLM routing — mirrors api/score.js patterns
    ════════════════════════════════════════════════════════════════ */
 
+export const VALID_CLAUDE_MODELS = [
+  'claude-haiku-5-5',
+  'claude-haiku-4-5-20251001',
+  'claude-haiku-4-5',
+  'claude-sonnet-5',
+  'claude-sonnet-4-5-20250929',
+  'claude-3-5-haiku-latest',
+  'claude-3-5-haiku-20241022',
+  'claude-3-5-sonnet-latest',
+  'claude-3-haiku-20240307',
+];
+
 export async function callLLM(provider = 'claude', key, systemPrompt, userPrompt, timer, label = 'LLM synthesis') {
   timer?.start(label);
   let result;
-  const activeProvider = provider || 'claude';
+  const activeProvider = (provider || 'claude').toLowerCase();
   try {
     switch (activeProvider) {
       case 'claude':
+      case 'anthropic':
         result = await callClaude(key, systemPrompt, userPrompt);
         break;
       case 'gemini':
@@ -2169,24 +2206,52 @@ export async function callLLM(provider = 'claude', key, systemPrompt, userPrompt
       case 'openai':
         result = await callOpenAI(key, systemPrompt, userPrompt);
         break;
+      case 'groq':
+        result = await callGroq(key, systemPrompt, userPrompt);
+        break;
       default:
         throw new Error(`Unknown provider: ${activeProvider}`);
     }
   } catch (primaryErr) {
     console.warn(`[callLLM] Primary provider '${activeProvider}' failed: ${primaryErr.message}. Attempting fallback providers...`);
 
-    // Fallback 1: If primary was Claude or OpenAI, try Gemini if a key is available
-    const geminiKey = process.env.GEMINI_API_KEY || (key && !key.startsWith('sk-ant-') && !key.startsWith('sk-proj-') ? key : null);
-    if (activeProvider !== 'gemini' && geminiKey) {
+    // Fallback 0: If primary was NOT Claude, try Claude if a server Anthropic key is available
+    const claudeKey = [process.env.ANTHROPIC_API_KEY, process.env.CRON_LLM_KEY, process.env.LLM_KEY, key]
+      .find((k) => k && typeof k === 'string' && k.trim().startsWith('sk-ant-'));
+    if (!result && activeProvider !== 'claude' && activeProvider !== 'anthropic' && claudeKey) {
+      try {
+        console.log('[callLLM] Falling back to Claude...');
+        result = await callClaude(claudeKey.trim(), systemPrompt, userPrompt);
+      } catch (claudeErr) {
+        console.warn('[callLLM] Claude fallback failed:', claudeErr.message);
+      }
+    }
+
+    // Fallback 1: Try Gemini if a Gemini key is available
+    const geminiKey = [process.env.GEMINI_API_KEY, process.env.CRON_LLM_KEY, process.env.LLM_KEY, key]
+      .find((k) => k && typeof k === 'string' && !k.trim().startsWith('sk-ant-') && !k.trim().startsWith('sk-proj-') && !k.trim().startsWith('gsk_'));
+    if (!result && activeProvider !== 'gemini' && geminiKey) {
       try {
         console.log('[callLLM] Falling back to Gemini...');
-        result = await callGemini(geminiKey, systemPrompt, userPrompt);
+        result = await callGemini(geminiKey.trim(), systemPrompt, userPrompt);
       } catch (geminiErr) {
         console.warn('[callLLM] Gemini fallback failed:', geminiErr.message);
       }
     }
 
-    // Fallback 2: Try OpenAI if an OpenAI key is available
+    // Fallback 2: Try Groq (Llama 3.3 70B) if a Groq key is available
+    const groqKey = [process.env.CRON_GROQ_KEY, process.env.GROQ_API_KEY, process.env.VITE_GROQ_KEY, process.env.GROQ_KEY, key]
+      .find((k) => k && typeof k === 'string' && k.trim().startsWith('gsk_'));
+    if (!result && activeProvider !== 'groq' && groqKey) {
+      try {
+        console.log('[callLLM] Falling back to Groq Llama 3.3 70B...');
+        result = await callGroq(groqKey.trim(), systemPrompt, userPrompt);
+      } catch (groqErr) {
+        console.warn('[callLLM] Groq fallback failed:', groqErr.message);
+      }
+    }
+
+    // Fallback 3: Try OpenAI if an OpenAI key is available
     const openaiKey = process.env.OPENAI_API_KEY || (key && key.startsWith('sk-proj-') ? key : null);
     if (!result && activeProvider !== 'openai' && openaiKey) {
       try {
@@ -2263,90 +2328,141 @@ async function callGemini(key, systemPrompt, userPrompt) {
 }
 
 async function callClaude(key, systemPrompt, userPrompt) {
-  const models = [
-    'claude-haiku-5-5',
-    'claude-3-5-haiku-latest',
-    'claude-3-5-haiku-20241022',
-    'claude-3-haiku-20240307',
-    'claude-sonnet-5',
-    'claude-3-5-sonnet-latest',
-  ];
+  const candidateKeys = Array.from(new Set(
+    [
+      key && typeof key === 'string' && key.trim().startsWith('sk-ant-') ? key.trim() : null,
+      process.env.ANTHROPIC_API_KEY?.trim(),
+      process.env.CRON_LLM_KEY?.trim()?.startsWith('sk-ant-') ? process.env.CRON_LLM_KEY.trim() : null,
+      process.env.LLM_KEY?.trim()?.startsWith('sk-ant-') ? process.env.LLM_KEY.trim() : null,
+      key && typeof key === 'string' ? key.trim() : null,
+    ].filter(Boolean)
+  ));
 
+  const models = VALID_CLAUDE_MODELS;
   let lastErr = null;
-  for (const model of models) {
-    let response;
-    try {
-      response = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': key,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
-          model,
-          max_tokens: 8192,
-          system: systemPrompt,
-          messages: [{ role: 'user', content: userPrompt }],
-        }),
-        signal: AbortSignal.timeout(150000),
-      });
-    } catch (netErr) {
-      lastErr = netErr;
-      console.warn(`[callClaude] Network error with model ${model}:`, netErr.message);
-      continue;
-    }
 
-    if (response.ok) {
-      const data = await response.json().catch(() => ({}));
-      if (data.stop_reason === 'max_tokens') {
-        console.warn(`[callClaude] Output reached max_tokens (8192) ceiling with model ${model}. Response was truncated by Anthropic.`);
+  for (const activeKey of candidateKeys) {
+    for (const model of models) {
+      const maxTokens = model === 'claude-3-haiku-20240307' ? 4096 : 8192;
+      let response;
+      try {
+        response = await fetch('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': activeKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify({
+            model,
+            max_tokens: maxTokens,
+            system: systemPrompt,
+            messages: [{ role: 'user', content: userPrompt }],
+          }),
+          signal: AbortSignal.timeout(150000),
+        });
+      } catch (netErr) {
+        lastErr = netErr;
+        console.warn(`[callClaude] Network error with model ${model}:`, netErr.message);
+        continue;
       }
 
-      const textBlocks = data.content?.filter((b) => b.type === 'text' && typeof b.text === 'string') || [];
-      let fullText = textBlocks.map((b) => b.text).join('\n').trim();
+      if (response.ok) {
+        const data = await response.json().catch(() => ({}));
+        if (data.stop_reason === 'max_tokens') {
+          console.warn(`[callClaude] Output reached max_tokens (${maxTokens}) ceiling with model ${model}. Response was truncated by Anthropic.`);
+        }
 
-      if (!fullText && Array.isArray(data.content)) {
-        for (const block of data.content) {
-          if (typeof block.text === 'string' && block.text.trim()) {
-            fullText = block.text.trim();
-            break;
-          }
-          if (typeof block.thinking === 'string' && block.thinking.trim() && block.thinking.includes('{')) {
-            fullText = block.thinking.trim();
-            break;
+        const textBlocks = data.content?.filter((b) => b.type === 'text' && typeof b.text === 'string') || [];
+        let fullText = textBlocks.map((b) => b.text).join('\n').trim();
+
+        if (!fullText && Array.isArray(data.content)) {
+          for (const block of data.content) {
+            if (typeof block.text === 'string' && block.text.trim()) {
+              fullText = block.text.trim();
+              break;
+            }
+            if (typeof block.thinking === 'string' && block.thinking.trim() && block.thinking.includes('{')) {
+              fullText = block.thinking.trim();
+              break;
+            }
           }
         }
+
+        if (fullText) {
+          const usage = data.usage
+            ? {
+                input_tokens: data.usage.input_tokens || 0,
+                output_tokens: data.usage.output_tokens || 0,
+              }
+            : null;
+          return { text: fullText, usage, stopReason: data.stop_reason };
+        }
+
+        console.warn(`[callClaude] Model ${model} returned HTTP 200 with no text content. stop_reason: ${data.stop_reason}, block types: ${data.content?.map(c => c.type).join(', ')}`);
+        lastErr = new Error(`Claude model ${model} returned no text content (stop_reason: ${data.stop_reason || 'unknown'})`);
+        continue;
       }
 
-      if (fullText) {
-        const usage = data.usage
-          ? {
-              input_tokens: data.usage.input_tokens || 0,
-              output_tokens: data.usage.output_tokens || 0,
-            }
-          : null;
-        return { text: fullText, usage, stopReason: data.stop_reason };
+      const errBody = await response.json().catch(() => ({}));
+      const detail = errBody.error?.message || response.statusText;
+      lastErr = Object.assign(
+        new Error(`Claude API error (${model}): ${detail}`),
+        { status: response.status }
+      );
+      if (response.status === 404 || response.status === 400 || response.status === 529 || response.status === 503) {
+        continue;
       }
-
-      console.warn(`[callClaude] Model ${model} returned HTTP 200 with no text content. stop_reason: ${data.stop_reason}, block types: ${data.content?.map(c => c.type).join(', ')}`);
-      lastErr = new Error(`Claude model ${model} returned no text content (stop_reason: ${data.stop_reason || 'unknown'})`);
-      continue;
+      if (response.status === 401 || response.status === 403) {
+        // Invalid key: break inner model loop to try next candidate key if available
+        break;
+      }
+      throw lastErr;
     }
+  }
 
+  throw lastErr || new Error('Claude API request failed.');
+}
+
+async function callGroq(key, systemPrompt, userPrompt) {
+  const activeKey = (key && key.startsWith('gsk_'))
+    ? key
+    : (process.env.CRON_GROQ_KEY || process.env.GROQ_API_KEY || process.env.VITE_GROQ_KEY || process.env.GROQ_KEY || key);
+  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${activeKey}`,
+    },
+    body: JSON.stringify({
+      model: 'llama-3.3-70b-versatile',
+      response_format: { type: 'json_object' },
+      max_tokens: 8192,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    }),
+    signal: AbortSignal.timeout(120000),
+  });
+
+  if (!response.ok) {
     const errBody = await response.json().catch(() => ({}));
-    const detail = errBody.error?.message || response.statusText;
-    lastErr = Object.assign(
-      new Error(`Claude API error (${model}): ${detail}`),
+    throw Object.assign(
+      new Error(`Groq LLM error: ${errBody.error?.message || response.statusText}`),
       { status: response.status }
     );
-    if (response.status === 404 || response.status === 400) {
-      continue;
-    }
-    throw lastErr;
   }
-  
-  throw lastErr || new Error('Claude API request failed.');
+
+  const data = await response.json();
+  const text = data.choices?.[0]?.message?.content || '';
+  const usage = data.usage
+    ? {
+        input_tokens: data.usage.prompt_tokens || 0,
+        output_tokens: data.usage.completion_tokens || 0,
+      }
+    : null;
+  return { text, usage };
 }
 
 async function callOpenAI(key, systemPrompt, userPrompt) {

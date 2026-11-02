@@ -16,6 +16,7 @@ import {
   createTimer,
   cleanRawTranscript,
   buildDigestPrompt,
+  synthesizeCompleteDigest,
   callLLM,
   extractJSON,
   getLatestMarketCallDateStr,
@@ -198,7 +199,7 @@ export default async function handler(req, res) {
     const provider = process.env.CRON_LLM_PROVIDER || process.env.LLM_PROVIDER || 'claude';
     const llmKey = provider === 'groq'
       ? (process.env.CRON_GROQ_KEY || process.env.GROQ_API_KEY || process.env.CRON_LLM_KEY)
-      : (process.env.CRON_LLM_KEY || process.env.LLM_KEY || process.env.GEMINI_API_KEY);
+      : (process.env.ANTHROPIC_API_KEY || process.env.CRON_LLM_KEY || process.env.LLM_KEY || process.env.GEMINI_API_KEY);
 
     if (!llmKey) {
       return res.status(500).json({
@@ -206,13 +207,17 @@ export default async function handler(req, res) {
       });
     }
 
-    /* ── Step 3: Build Digest Prompt & Call LLM ── */
+    /* ── Step 3: Build Digest Prompt & Call LLM (Two-Stage Synthesis) ── */
     timer.start('LLM Digest Generation');
-    const { systemPrompt, userPrompt } = buildDigestPrompt(cleanedTranscript, videoTitle);
-    const rawLLMResponse = await callLLM(provider, llmKey, systemPrompt, userPrompt, timer);
-    const llmText = typeof rawLLMResponse === 'string' ? rawLLMResponse : rawLLMResponse.text;
-    const llmUsage = typeof rawLLMResponse === 'object' ? rawLLMResponse.usage : null;
-    let digest = extractJSON(llmText);
+    let digest = await synthesizeCompleteDigest({
+      provider,
+      llmKey,
+      transcript: cleanedTranscript,
+      videoTitle,
+      targetDateStr: todayStr,
+      timer,
+    });
+    const llmUsage = digest?.usage || null;
     timer.end('LLM Digest Generation');
 
     if (!digest || !digest.guest) {

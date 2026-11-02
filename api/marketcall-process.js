@@ -25,6 +25,8 @@ import {
   callLLM,
   extractJSON,
   getLatestMarketCallDateStr,
+  isWeekendDateStr,
+  isBroadcastCurrentlyLiveET,
   findMatchingYtVideo,
   parseDateFromTitle,
   sanitizeAnalystName,
@@ -96,7 +98,7 @@ export default async function handler(req, res) {
     }
 
     youtubeKey = body.youtubeKey || process.env.CRON_YOUTUBE_KEY || process.env.VITE_YOUTUBE_KEY || process.env.YOUTUBE_KEY || '';
-    groqKey = body.groqKey || process.env.CRON_GROQ_KEY || process.env.VITE_GROQ_KEY || process.env.GROQ_KEY || '';
+    groqKey = body.groqKey || process.env.CRON_GROQ_KEY || process.env.GROQ_API_KEY || process.env.VITE_GROQ_KEY || process.env.GROQ_KEY || '';
 
     if (body.llmKey && body.llmKey.trim()) {
       llmKey = body.llmKey.trim();
@@ -104,8 +106,8 @@ export default async function handler(req, res) {
     } else {
       provider = process.env.CRON_LLM_PROVIDER || process.env.LLM_PROVIDER || 'claude';
       llmKey = provider === 'groq'
-        ? (process.env.CRON_GROQ_KEY || process.env.CRON_LLM_KEY || process.env.LLM_KEY)
-        : (process.env.ANTHROPIC_API_KEY || process.env.CRON_LLM_KEY || process.env.LLM_KEY || '');
+        ? (process.env.CRON_GROQ_KEY || process.env.GROQ_API_KEY || process.env.CRON_LLM_KEY || process.env.LLM_KEY)
+        : (process.env.ANTHROPIC_API_KEY || process.env.CRON_LLM_KEY || process.env.LLM_KEY || process.env.GEMINI_API_KEY || '');
     }
 
     if (isDebugSecret) {
@@ -123,10 +125,22 @@ export default async function handler(req, res) {
     : getLatestMarketCallDateStr();
   const jobId = req.body?.jobId || (isDebug ? `debug-${Date.now()}` : generateJobId(targetDateStr));
 
-  const latestValidBroadcastDate = getLatestMarketCallDateStr();
-  if (targetDateStr > latestValidBroadcastDate) {
+  if (isWeekendDateStr(targetDateStr)) {
     return res.status(400).json({
-      error: `Market Call episode for ${targetDateStr} has not aired yet. Broadcasts air Mon-Fri at 12:00 PM EST (9:00 AM PST).`,
+      error: `BNN Bloomberg Market Call only airs Monday through Friday (12:00 PM – 1:00 PM ET). No broadcast aired on weekend date ${targetDateStr}.`,
+    });
+  }
+
+  if (isBroadcastCurrentlyLiveET(targetDateStr) && !req.body?.audioUrl) {
+    return res.status(400).json({
+      error: `Today's BNN Market Call broadcast (${targetDateStr}) is currently airing live (12:00 PM – 1:00 PM ET). Live audio capture completes around 1:01 PM ET.`,
+    });
+  }
+
+  const latestValidBroadcastDate = getLatestMarketCallDateStr();
+  if (targetDateStr > latestValidBroadcastDate && !req.body?.audioUrl) {
+    return res.status(400).json({
+      error: `Market Call episode for ${targetDateStr} has not finished airing yet. Broadcasts air Mon-Fri from 12:00 PM to 1:00 PM ET (9:00 AM - 10:00 AM PT).`,
     });
   }
 
@@ -480,60 +494,65 @@ export default async function handler(req, res) {
     /* Non-blocking background pruning of old jobs older than 14 days */
     pruneStaleJobs(supabase, 14).catch(() => { });
 
-    /* Non-blocking background cleanup of older superseded rows for this exact date */
-    supabase
-      .from('digest_jobs')
-      .delete()
-      .eq('episode_date', selectedVideo.episodeDate || targetDateStr)
-      .neq('id', jobId)
-      .then(({ error: delErr }) => {
-        if (delErr) console.warn('[marketcall-process] Superseded row cleanup warning:', delErr.message);
-      })
-      .catch(() => { });
+    /* Cleanup older superseded or failed rows for this exact date (while preserving audio-DATE cache) */
+    const effectiveEpDate = selectedVideo.episodeDate || targetDateStr;
+    try {
+      await supabase
+        .from('digest_jobs')
+        .delete()
+        .eq('episode_date', effectiveEpDate)
+        .neq('id', jobId)
+        .neq('id', `audio-${effectiveEpDate}`);
+    } catch (delErr) {
+      console.warn('[marketcall-process] Superseded row cleanup warning:', delErr.message);
+    }
 
-    /* ── Step 7: Track Record Processing (Passive & Cold-Start) ── */
+    /* ── Step 7: Track Record Processing & Golden Goose Evaluation ── */
     // Syndicated holiday rebroadcasts must never duplicate picks in analyst_track_record
+    // Client polling /api/marketcall-status already sees status='complete' from updateJob above,
+    // so awaiting these ensures Vercel does not freeze the serverless container before they finish.
     if (digest.guest && !digest.isRebroadcast) {
-      /* Fire-and-forget background processing so digest response is never delayed */
-      (async () => {
-        try {
-          const { normalizeAnalystName, parseBnnPastPicksArticle } = await import('./_bnnScraper.js');
-          const cleanGuest = normalizeAnalystName(digest.guest);
+      try {
+        const { normalizeAnalystName } = await import('./_bnnScraper.js');
+        const cleanGuest = normalizeAnalystName(digest.guest);
 
-          /* 1. Upsert today's top picks from digest into analyst_track_record */
-          const picksList = Array.isArray(digest.picks) ? digest.picks : Array.isArray(digest.top_picks) ? digest.top_picks : [];
-          if (picksList.length > 0) {
-            const digestRows = picksList.map((p) => ({
-              analyst_name: cleanGuest,
-              ticker: (p.ticker || '').trim().toUpperCase(),
-              pick_publish_date: targetDateStr,
-              then_price: typeof p.thenPrice === 'number' ? p.thenPrice : typeof p.price === 'number' ? p.price : 100,
-              now_price: typeof p.nowPrice === 'number' ? p.nowPrice : typeof p.price === 'number' ? p.price : 100,
-              total_return_pct: typeof p.returnPct === 'number' ? p.returnPct : 0,
-              source_article_url: `https://www.bnnbloomberg.ca/video/shows/market-call/`,
-            })).filter((r) => r.ticker && r.analyst_name);
+        /* 1. Upsert today's top picks from digest into analyst_track_record */
+        const picksList = Array.isArray(digest.picks) ? digest.picks : Array.isArray(digest.top_picks) ? digest.top_picks : [];
+        if (picksList.length > 0) {
+          const digestRows = picksList.map((p) => ({
+            analyst_name: cleanGuest,
+            ticker: (p.ticker || '').trim().toUpperCase(),
+            pick_publish_date: targetDateStr,
+            then_price: typeof p.thenPrice === 'number' ? p.thenPrice : typeof p.price === 'number' ? p.price : 100,
+            now_price: typeof p.nowPrice === 'number' ? p.nowPrice : typeof p.price === 'number' ? p.price : 100,
+            total_return_pct: typeof p.returnPct === 'number' ? p.returnPct : 0,
+            source_article_url: `https://www.bnnbloomberg.ca/video/shows/market-call/`,
+          })).filter((r) => r.ticker && r.analyst_name);
 
-            if (digestRows.length > 0) {
-              await supabase.from('analyst_track_record').upsert(digestRows, {
-                onConflict: 'analyst_name, ticker, pick_publish_date',
-                ignoreDuplicates: true,
-              });
-              console.log(`[marketcall-process] Direct digest capture inserted ${digestRows.length} rows for ${cleanGuest}`);
-            }
+          if (digestRows.length > 0) {
+            await supabase.from('analyst_track_record').upsert(digestRows, {
+              onConflict: 'analyst_name, ticker, pick_publish_date',
+              ignoreDuplicates: true,
+            });
+            console.log(`[marketcall-process] Direct digest capture inserted ${digestRows.length} rows for ${cleanGuest}`);
           }
+        }
 
-          /* 2. Cold-Start Capture: Check if analyst has < 10 existing track record rows */
-          const { count: existingCount } = await supabase
-            .from('analyst_track_record')
-            .select('id', { count: 'exact', head: true })
-            .ilike('analyst_name', `%${cleanGuest}%`);
+        const protocol = req.headers['x-forwarded-proto'] || 'https';
+        const host = req.headers.host || 'roguefa.vercel.app';
+        const internalSecret = process.env.API_SECRET || process.env.CRON_SECRET || process.env.ADMIN_PASSWORD || '';
 
-          if (!existingCount || existingCount < 10) {
-            console.log(`[marketcall-process] Cold-start triggered for analyst "${cleanGuest}" (count: ${existingCount || 0})`);
-            const protocol = req.headers['x-forwarded-proto'] || 'http';
-            const host = req.headers.host || 'localhost:3000';
-            const coldstartUrl = `${protocol}://${host}/api/analyst-record?action=coldstart`;
+        /* 2. Cold-Start Capture: Check if analyst has < 10 existing track record rows */
+        const { count: existingCount } = await supabase
+          .from('analyst_track_record')
+          .select('id', { count: 'exact', head: true })
+          .ilike('analyst_name', `%${cleanGuest}%`);
 
+        const backgroundTasks = [];
+        if (!existingCount || existingCount < 10) {
+          console.log(`[marketcall-process] Cold-start triggered for analyst "${cleanGuest}" (count: ${existingCount || 0})`);
+          const coldstartUrl = `${protocol}://${host}/api/analyst-record?action=coldstart`;
+          backgroundTasks.push(
             fetch(coldstartUrl, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -541,30 +560,29 @@ export default async function handler(req, res) {
               signal: AbortSignal.timeout(15000),
             }).catch((csErr) => {
               console.warn('[marketcall-process] Non-blocking cold-start fetch failed:', csErr.message);
-            });
-          }
-
-          /* 3. Golden Goose Evaluation: Pre-compute LLM Eyes for the 7-day window & persist to Supabase */
-          try {
-            const protocol = req.headers['x-forwarded-proto'] || 'http';
-            const host = req.headers.host || 'localhost:3000';
-            const ggUrl = `${protocol}://${host}/api/goldengoose`;
-
-            fetch(ggUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ windowDays: 7, llmKey, provider, force: true }),
-              signal: AbortSignal.timeout(20000),
-            }).catch((ggErr) => {
-              console.warn('[marketcall-process] Background Golden Goose trigger warning:', ggErr.message);
-            });
-          } catch (ggErr) {
-            console.warn('[marketcall-process] Golden Goose trigger error:', ggErr.message);
-          }
-        } catch (trackErr) {
-          console.warn('[marketcall-process] Track record processing warning:', trackErr.message);
+            })
+          );
         }
-      })();
+
+        /* 3. Golden Goose Evaluation: Pre-compute LLM Eyes for the 7-day window & persist to Supabase */
+        const ggUrl = `${protocol}://${host}/api/goldengoose`;
+        const ggHeaders = { 'Content-Type': 'application/json' };
+        if (internalSecret) ggHeaders['Authorization'] = `Bearer ${internalSecret}`;
+        backgroundTasks.push(
+          fetch(ggUrl, {
+            method: 'POST',
+            headers: ggHeaders,
+            body: JSON.stringify({ windowDays: 7, llmKey, provider, force: true }),
+            signal: AbortSignal.timeout(20000),
+          }).catch((ggErr) => {
+            console.warn('[marketcall-process] Background Golden Goose trigger warning:', ggErr.message);
+          })
+        );
+
+        await Promise.allSettled(backgroundTasks);
+      } catch (trackErr) {
+        console.warn('[marketcall-process] Track record processing warning:', trackErr.message);
+      }
     }
 
     return res.status(200).json({ jobId, status: 'complete', result });
