@@ -1246,7 +1246,7 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
 
             {/* Official Source Attribution Outbound Link */}
             <a
-              href="https://www.bnnbloomberg.ca/market-call"
+              href="https://www.bnnbloomberg.ca/video/shows/market-call/"
               target="_blank"
               rel="noreferrer"
               className="h-8 px-3.5 inline-flex items-center gap-2 bg-surface-card hover:bg-surface-elevated rounded-full text-xs font-medium text-dim hover:text-prime shadow-antigravity transition-all shrink-0"
