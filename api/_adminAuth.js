@@ -59,9 +59,9 @@ export async function handleAdminAuthRequest(req, res) {
       return res.status(401).json({ error: 'Incorrect admin password.' });
     }
 
-    // Generate 7-day HMAC signed session token
+    // Generate 90-day HMAC signed session token so admin stays authenticated across weeks
     const secret = getAdminSecret();
-    const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000;
+    const expiresAt = Date.now() + 90 * 24 * 60 * 60 * 1000;
     const payload = `admin:${expiresAt}`;
     const signature = crypto.createHmac('sha256', secret).update(payload).digest('hex');
     const token = `${payload}.${signature}`;

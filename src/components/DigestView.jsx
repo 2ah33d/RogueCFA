@@ -121,7 +121,7 @@ function parseDateFromTitle(title) {
  * @param {Function} props.onSelectGuest - (guestName) => void — opens GuestModal
  * @param {Function} props.onOpenSettings - () => void — opens settings panel
  */
-export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker, onSelectGuest, onOpenSettings }) {
+export default function DigestView({ isAdmin = false, onOpenAdmin, onAdminExpired, onScoreTicker, onSelectGuest, onOpenSettings }) {
   const todayStr = getLatestBroadcastDateET();
   const [digest, setDigest] = useState(null);
   const [videoInfo, setVideoInfo] = useState(null);
@@ -469,9 +469,14 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
       }
 
       if (data.status === 'not_published') {
+        if (isAdmin && onAdminExpired) {
+          onAdminExpired();
+        }
         setError({
           type: 'not_published',
-          message: data.message || `No broadcast digest has been published for ${validTargetDate || todayStr} yet.`,
+          message: isAdmin
+            ? 'Your admin session expired on the server — please sign in again to generate this digest.'
+            : (data.message || `No broadcast digest has been published for ${validTargetDate || todayStr} yet.`),
         });
         return;
       }
@@ -527,7 +532,7 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
         setHasAttempted(true);
       }
     }
-  }, [todayStr, isAdmin, onOpenAdmin, handleDigestReceived]);
+  }, [todayStr, isAdmin, onOpenAdmin, onAdminExpired, handleDigestReceived]);
 
   /* ══════════════════════════════════════════
      Polling effect: when activeJobId is set,

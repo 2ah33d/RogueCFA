@@ -67,7 +67,20 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [isAdmin, setIsAdmin] = useState(() => {
     try {
-      return Boolean(localStorage.getItem('roguefa_admin_session'));
+      const token = localStorage.getItem('roguefa_admin_token');
+      if (!token || !token.includes('.')) {
+        localStorage.removeItem('roguefa_admin_session');
+        return false;
+      }
+      const [payload] = token.split('.');
+      const [role, expStr] = (payload || '').split(':');
+      const exp = parseInt(expStr, 10);
+      if (role !== 'admin' || isNaN(exp) || Date.now() > exp) {
+        localStorage.removeItem('roguefa_admin_token');
+        localStorage.removeItem('roguefa_admin_session');
+        return false;
+      }
+      return true;
     } catch {
       return false;
     }
@@ -96,6 +109,25 @@ export default function App() {
 
   /* Modal for guest analyst track record */
   const [selectedGuest, setSelectedGuest] = useState(null);
+
+  /* Verify persisted admin token against backend on mount so header never shows stale "Admin Active" */
+  useEffect(() => {
+    const token = localStorage.getItem('roguefa_admin_token');
+    if (!token) return;
+    fetch('/api/admin-auth', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && data.authenticated === false) {
+          localStorage.removeItem('roguefa_admin_token');
+          localStorage.removeItem('roguefa_admin_session');
+          setIsAdmin(false);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   /* URL & Keyboard shortcut for Admin Login (?admin=login or Ctrl+Shift+A) */
   useEffect(() => {
@@ -361,6 +393,13 @@ export default function App() {
                   <DigestView
                     isAdmin={isAdmin}
                     onOpenAdmin={() => setShowAdminModal(true)}
+                    onAdminExpired={() => {
+                      localStorage.removeItem('roguefa_admin_token');
+                      localStorage.removeItem('roguefa_admin_session');
+                      setIsAdmin(false);
+                      addToast('Admin session expired — please sign in again.', 'info');
+                      setShowAdminModal(true);
+                    }}
                     onScoreTicker={(ticker, guest) => {
                       setPrefilledTicker(ticker);
                       setPrefilledGuest(guest);
