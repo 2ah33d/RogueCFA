@@ -232,20 +232,6 @@ export default function GoldenGoosePanel({ episodes = [], isAdmin = false, onSel
     }
   }, [buyHoldCandidates, sellCandidates]);
 
-  if (!episodes || episodes.length === 0) {
-    return (
-      <div className="bg-surface-card border border-edge/60 rounded-2xl p-6 text-center shadow-antigravity my-6">
-        <div className="w-12 h-12 mx-auto mb-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-xl">
-          🪿
-        </div>
-        <h3 className="text-base font-bold text-prime mb-1">Golden Goose Signals Pending</h3>
-        <p className="text-xs text-dim max-w-md mx-auto">
-          Load recent BNN MarketCall episode digests from history to build deterministic shortlists and run conviction evaluation.
-        </p>
-      </div>
-    );
-  }
-
   /* Extract effective picks (either AI curated or shortlist fallback) */
   let goldenPicks = llmResult?.goldenPicks || [];
   let warningSells = llmResult?.warningSells || [];
@@ -284,7 +270,7 @@ export default function GoldenGoosePanel({ episodes = [], isAdmin = false, onSel
   }, [goldenPicks, warningSells]);
 
   const { formatTickerPrice } = useBatchLivePrices(gooseTickers, {
-    enabled: gooseTickers.length > 0,
+    enabled: Boolean(episodes && episodes.length > 0 && gooseTickers.length > 0),
   });
 
   /* Create quick lookup map for candidate details, merging API shortlists with local candidates */
@@ -355,6 +341,20 @@ export default function GoldenGoosePanel({ episodes = [], isAdmin = false, onSel
   }, [warningSells, candidateMap]);
 
   const displayWarningSells = sortedWarningSells.slice(0, 4);
+
+  if (!episodes || episodes.length === 0) {
+    return (
+      <div className="bg-surface-card border border-edge/60 rounded-2xl p-6 text-center shadow-antigravity my-6">
+        <div className="w-12 h-12 mx-auto mb-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-xl">
+          🪿
+        </div>
+        <h3 className="text-base font-bold text-prime mb-1">Golden Goose Signals Pending</h3>
+        <p className="text-xs text-dim max-w-md mx-auto">
+          Load recent BNN MarketCall episode digests from history to build deterministic shortlists and run conviction evaluation.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="w-full max-w-4xl mx-auto my-6 sm:my-8 space-y-4 sm:space-y-6 font-sans">

@@ -744,6 +744,31 @@ test('transcribeAudioChunkWithGroq automatically fails over to alternate Whisper
   }
 });
 
+test('getLatestBroadcastDateET prevents evening UTC rollover and DigestView/GoldenGoosePanel have zero TDZ or post-return hooks', async () => {
+  const fs = await import('node:fs');
+  const { getLatestBroadcastDateET } = await import('../src/lib/utils.js');
+
+  // 6:09 PM MST on Dec 23 = 01:09 UTC on Dec 24 -> MUST resolve to 2026-12-23, NOT tomorrow 2026-12-24!
+  const eveningMst = new Date('2026-12-23T18:09:11-07:00');
+  assert.equal(getLatestBroadcastDateET(eveningMst), '2026-12-23');
+
+  // Verify DigestView declares handleBackToLastSaved, handleGoToToday, handleSelectHistoricalDigest, handleRenewDigest BEFORE if (loading)
+  const digestViewSrc = fs.readFileSync('src/components/DigestView.jsx', 'utf8');
+  const loadingIdx = digestViewSrc.indexOf('if (loading)');
+  assert.ok(loadingIdx > 0);
+  for (const fnName of ['const handleBackToLastSaved', 'const handleGoToToday', 'const handleSelectHistoricalDigest', 'const handleRenewDigest']) {
+    const fnIdx = digestViewSrc.indexOf(fnName);
+    assert.ok(fnIdx > 0 && fnIdx < loadingIdx, `${fnName} must be declared before early return if (loading) to prevent TDZ crash`);
+  }
+
+  // Verify GoldenGoosePanel declares all useMemo/useBatchLivePrices hooks BEFORE early return if (!episodes || episodes.length === 0)
+  const ggSrc = fs.readFileSync('src/components/GoldenGoosePanel.jsx', 'utf8');
+  const emptyGuardIdx = ggSrc.indexOf('if (!episodes || episodes.length === 0)');
+  const lastUseMemoIdx = ggSrc.lastIndexOf('useMemo(');
+  const batchPricesIdx = ggSrc.indexOf('useBatchLivePrices(');
+  assert.ok(emptyGuardIdx > lastUseMemoIdx && emptyGuardIdx > batchPricesIdx, 'All React hooks in GoldenGoosePanel must execute before empty-episodes early return');
+});
+
 
 
 

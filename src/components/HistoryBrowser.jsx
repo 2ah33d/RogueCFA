@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import Calendar from './ui/calendar';
+import { getLatestBroadcastDateET } from '../lib/utils';
 
 /**
  * HistoryBrowser.jsx — Smooth Framer Motion dropdown calendar menu.
@@ -84,7 +85,7 @@ export default function HistoryBrowser({ selectedDate, onSelectDigest, className
     );
   }
 
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getLatestBroadcastDateET();
   const historyList = [...(history || [])];
 
   /* If todayStr is not in history list, prepend a placeholder trigger item */

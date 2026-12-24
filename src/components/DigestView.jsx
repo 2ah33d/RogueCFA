@@ -7,6 +7,7 @@ import DigestPickCard from './DigestPickCard';
 import HistoryBrowser from './HistoryBrowser';
 import GoldenGoosePanel from './GoldenGoosePanel';
 import { useBatchLivePrices } from '../lib/priceFetcher';
+import { getLatestBroadcastDateET } from '../lib/utils';
 
 /**
  * Format the entire AI output into markdown text for clipboard copying,
@@ -16,7 +17,7 @@ export function formatDigestToMarkdown(digest, videoInfo) {
   if (!digest) return '';
 
   const lines = [];
-  const dateStr = videoInfo?.episodeDate || new Date().toISOString().split('T')[0];
+  const dateStr = videoInfo?.episodeDate || getLatestBroadcastDateET();
   const titleStr = videoInfo?.videoTitle || `BNN Bloomberg MarketCall (${dateStr})`;
 
   lines.push(`# ${titleStr}`);
@@ -121,7 +122,7 @@ function parseDateFromTitle(title) {
  * @param {Function} props.onOpenSettings - () => void — opens settings panel
  */
 export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker, onSelectGuest, onOpenSettings }) {
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getLatestBroadcastDateET();
   const [digest, setDigest] = useState(null);
   const [videoInfo, setVideoInfo] = useState(null);
   const [selectedDate, setSelectedDate] = useState(todayStr);
@@ -356,112 +357,14 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
     }
   };
 
-  const fetchDigest = useCallback(async (force = false, targetDate = null) => {
-    const isForce = typeof force === 'boolean' ? force : false;
-    const validTargetDate = typeof targetDate === 'string' ? targetDate : null;
-
-    /* Token Guard: Generating/renewing uncached digests consumes LLM tokens and is restricted to Admin */
-    if (isForce && !isAdmin) {
-      if (onOpenAdmin) onOpenAdmin();
-      return;
-    }
-
-    const youtubeKey = getYoutubeKey();
-    const groqKey = getGroqKey();
-    const { llmKey } = getKeys();
-    const provider = getProvider();
-
-    setLoading(true);
-    setError(null);
-
-    let isPollingTrans = false;
-
-    try {
-      const payload = { youtubeKey, llmKey, provider, groqKey, force: isForce, bypassCache: isForce };
-      if (validTargetDate) {
-        payload.episodeDate = validTargetDate;
-      }
-
-      const adminToken = localStorage.getItem('roguefa_admin_token') || '';
-      const headers = { 'Content-Type': 'application/json' };
-      if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
-
-      const res = await fetch('/api/marketcall-digest', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
-      });
-
-      let data;
-      try {
-        data = await res.json();
-      } catch (parseErr) {
-        if (res.status === 504 || res.status === 500) {
-          throw new Error(`Server timeout (${res.status}). Please try again.`);
-        }
-        throw new Error(`API returned non-JSON response (${res.status}): ${parseErr.message}`);
-      }
-
-      if (data.status === 'not_published') {
-        setError({
-          type: 'not_published',
-          message: data.message || `No broadcast digest has been published for ${targetDate || todayStr} yet.`,
-        });
-        return;
-      }
-
-      /* ── Async flow: API returned a job ID — kick off the processor ── */
-      if (data.status === 'processing' && data.jobId) {
-        setActiveJobId(data.jobId);
-        setPollingElapsed(0);
-        isPollingTrans = true;
-
-        /* Fire-and-forget: kick off the heavy processing endpoint (Admin only). */
-        fetch('/api/marketcall-process', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ ...payload, jobId: data.jobId }),
-        }).catch(() => {
-          /* Ignore — if this fails, the polling will detect 'not_found' or timeout */
-        });
-
-        /* Loading stays true, polling useEffect takes over */
-        return;
-      }
-
-      if (data.error === 'no_episode') {
-        setError({
-          type: 'no_episode',
-          message: data.message || 'No MarketCall episode found for today.',
-        });
-      } else if (data.error === 'no_transcript') {
-        setError({
-          type: 'no_transcript',
-          message: data.message || 'Transcript not available yet.',
-        });
-        if (data.videoId) {
-          setVideoInfo({ videoId: data.videoId, videoTitle: data.videoTitle });
-        }
-      } else if (data.error) {
-        setError({
-          type: 'api_error',
-          message: data.error,
-        });
-      } else if (data.digest) {
-        handleDigestReceived(data);
-      }
-    } catch (err) {
-      setError({
-        type: 'api_error',
-        message: `Failed to fetch digest: ${err.message}`,
-      });
-    } finally {
-      if (!isPollingTrans) {
-        setLoading(false);
-        setHasAttempted(true);
-      }
-    }
-  }, [todayStr, isAdmin, onOpenAdmin]);
+  const stopPolling = useCallback(() => {
+    setActiveJobId(null);
+    setLoading(false);
+    setHasAttempted(true);
+    setPollingElapsed(0);
+    if (pollingRef.current) clearInterval(pollingRef.current);
+    if (elapsedRef.current) clearInterval(elapsedRef.current);
+  }, []);
 
   /** Shared handler for when a digest is received (from direct response or polling) */
   const handleDigestReceived = useCallback((data) => {
@@ -518,6 +421,113 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
       })
       .catch(() => {});
   }, [todayStr]);
+
+  const fetchDigest = useCallback(async (force = false, targetDate = null) => {
+    const isForce = typeof force === 'boolean' ? force : false;
+    const validTargetDate = typeof targetDate === 'string' ? targetDate : null;
+
+    /* Token Guard: Generating/renewing uncached digests consumes LLM tokens and is restricted to Admin */
+    if (isForce && !isAdmin) {
+      if (onOpenAdmin) onOpenAdmin();
+      return;
+    }
+
+    const youtubeKey = getYoutubeKey();
+    const groqKey = getGroqKey();
+    const { llmKey } = getKeys();
+    const provider = getProvider();
+
+    setLoading(true);
+    setError(null);
+
+    let isPollingTrans = false;
+
+    try {
+      const payload = { youtubeKey, llmKey, provider, groqKey, force: isForce, bypassCache: isForce };
+      if (validTargetDate) {
+        payload.episodeDate = validTargetDate;
+      }
+
+      const adminToken = localStorage.getItem('roguefa_admin_token') || '';
+      const headers = { 'Content-Type': 'application/json' };
+      if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
+
+      const res = await fetch('/api/marketcall-digest', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
+
+      let data;
+      try {
+        data = await res.json();
+      } catch (parseErr) {
+        if (res.status === 504 || res.status === 500) {
+          throw new Error(`Server timeout (${res.status}). Please try again.`);
+        }
+        throw new Error(`API returned non-JSON response (${res.status}): ${parseErr.message}`);
+      }
+
+      if (data.status === 'not_published') {
+        setError({
+          type: 'not_published',
+          message: data.message || `No broadcast digest has been published for ${validTargetDate || todayStr} yet.`,
+        });
+        return;
+      }
+
+      /* ── Async flow: API returned a job ID — kick off the processor ── */
+      if (data.status === 'processing' && data.jobId) {
+        setActiveJobId(data.jobId);
+        setPollingElapsed(0);
+        isPollingTrans = true;
+
+        /* Fire-and-forget: kick off the heavy processing endpoint (Admin only). */
+        fetch('/api/marketcall-process', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ ...payload, jobId: data.jobId }),
+        }).catch(() => {
+          /* Ignore — if this fails, the polling will detect 'not_found' or timeout */
+        });
+
+        /* Loading stays true, polling useEffect takes over */
+        return;
+      }
+
+      if (data.error === 'no_episode') {
+        setError({
+          type: 'no_episode',
+          message: data.message || 'No MarketCall episode found for today.',
+        });
+      } else if (data.error === 'no_transcript') {
+        setError({
+          type: 'no_transcript',
+          message: data.message || 'Transcript not available yet.',
+        });
+        if (data.videoId) {
+          setVideoInfo({ videoId: data.videoId, videoTitle: data.videoTitle });
+        }
+      } else if (data.error) {
+        setError({
+          type: 'api_error',
+          message: data.error,
+        });
+      } else if (data.digest) {
+        handleDigestReceived(data);
+      }
+    } catch (err) {
+      setError({
+        type: 'api_error',
+        message: `Failed to fetch digest: ${err.message}`,
+      });
+    } finally {
+      if (!isPollingTrans) {
+        setLoading(false);
+        setHasAttempted(true);
+      }
+    }
+  }, [todayStr, isAdmin, onOpenAdmin, handleDigestReceived]);
 
   /* ══════════════════════════════════════════
      Polling effect: when activeJobId is set,
@@ -595,21 +605,7 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
       clearInterval(pollingRef.current);
       clearInterval(elapsedRef.current);
     };
-  }, [activeJobId, handleDigestReceived]);
-
-  const stopPolling = () => {
-    setActiveJobId(null);
-    setLoading(false);
-    setHasAttempted(true);
-    setPollingElapsed(0);
-    if (pollingRef.current) clearInterval(pollingRef.current);
-    if (elapsedRef.current) clearInterval(elapsedRef.current);
-  };
-
-  /* Auto-fetch disabled per user request: only connect when user explicitly clicks Check Newer / Generate */
-  useEffect(() => {
-    /* Manual trigger only via buttons */
-  }, [digest, hasAttempted, loading, fetchDigest]);
+  }, [activeJobId, handleDigestReceived, stopPolling]);
 
   /** Trigger immediate fetch/check for newer episode (checks Supabase cache first; generates only if not yet published) */
   const handleCheckNewer = useCallback((forcedDate = null) => {
@@ -618,7 +614,131 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
     setDigest(null);
     const validForced = typeof forcedDate === 'string' ? forcedDate : null;
     fetchDigest(false, validForced);
-  }, [fetchDigest]);
+  }, [fetchDigest, stopPolling]);
+
+  /* Helper to return directly to Today's date without corrupting date headers */
+  const handleGoToToday = useCallback(() => {
+    setSelectedDate(todayStr);
+    const todayCached = getDigestCache(todayStr);
+    if (todayCached && todayCached.digest) {
+      setDigest(todayCached.digest);
+      setVideoInfo({
+        videoId: todayCached.videoId || '',
+        videoTitle: todayCached.videoTitle || `BNN Bloomberg MarketCall (${todayStr})`,
+        episodeDate: todayStr,
+      });
+    } else {
+      setDigest(null);
+      setVideoInfo({
+        videoId: '',
+        videoTitle: `BNN Bloomberg Market Call (${todayStr})`,
+        episodeDate: todayStr,
+      });
+    }
+    setError(null);
+  }, [todayStr]);
+
+  /* Helper to load the most recent saved digest from history (declared ABOVE all early returns to prevent TDZ errors) */
+  const handleBackToLastSaved = useCallback(async () => {
+    // 1. Instantaneous restore from in-memory history episodes
+    if (historyEpisodes && historyEpisodes.length > 0) {
+      const latestMem = historyEpisodes.find((h) => h && h.digest);
+      if (latestMem && latestMem.digest) {
+        const epDate = latestMem.episodeDate || todayStr;
+        setSelectedDate(epDate);
+        setDigest(latestMem.digest);
+        setVideoInfo({
+          videoId: latestMem.videoId || '',
+          videoTitle: latestMem.videoTitle || `BNN Bloomberg MarketCall (${epDate})`,
+          episodeDate: epDate,
+        });
+        setError(null);
+        return;
+      }
+    }
+
+    // 2. Instantaneous restore from localStorage cache
+    const cachedLatest = getDigestCache('latest_marketcall');
+    if (cachedLatest && cachedLatest.digest) {
+      const epDate = cachedLatest.episodeDate || todayStr;
+      setSelectedDate(epDate);
+      setDigest(cachedLatest.digest);
+      setVideoInfo({
+        videoId: cachedLatest.videoId || '',
+        videoTitle: cachedLatest.videoTitle || `BNN Bloomberg MarketCall (${epDate})`,
+        episodeDate: epDate,
+      });
+      setError(null);
+      return;
+    }
+
+    // 3. Fallback to API fetch if memory and cache are empty
+    try {
+      setLoading(true);
+      const res = await fetch('/api/marketcall-history?limit=10');
+      if (res.ok) {
+        const data = await res.json();
+        if (data && Array.isArray(data.history) && data.history.length > 0) {
+          const latestItem = data.history.find((h) => h && h.digest);
+          if (latestItem && latestItem.digest) {
+            const epDate = latestItem.episodeDate || todayStr;
+            setSelectedDate(epDate);
+            setDigest(latestItem.digest);
+            setVideoInfo({
+              videoId: latestItem.videoId || '',
+              videoTitle: latestItem.videoTitle || `BNN Bloomberg MarketCall (${epDate})`,
+              episodeDate: epDate,
+            });
+            setError(null);
+            return;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[DigestView] Failed to load latest saved episode:', err);
+    } finally {
+      setLoading(false);
+    }
+    handleGoToToday();
+  }, [historyEpisodes, todayStr, handleGoToToday]);
+
+  const handleSelectHistoricalDigest = useCallback((historicalItem) => {
+    if (historicalItem?.isTodayTrigger) {
+      handleCheckNewer();
+      return;
+    }
+    const epDate = historicalItem?.episodeDate || todayStr;
+    setSelectedDate(epDate);
+    setError(null);
+
+    if (historicalItem && historicalItem.digest) {
+      setDigest(historicalItem.digest);
+      setVideoInfo({
+        videoId: historicalItem.videoId,
+        videoTitle: historicalItem.videoTitle,
+        episodeDate: epDate,
+      });
+    } else if (epDate) {
+      setVideoInfo({
+        videoId: '',
+        videoTitle: `BNN Bloomberg Market Call (${epDate})`,
+        episodeDate: epDate,
+      });
+      setDigest(null);
+    }
+  }, [todayStr, handleCheckNewer]);
+
+  const handleRenewDigest = useCallback(() => {
+    if (!isAdmin) {
+      if (onOpenAdmin) onOpenAdmin();
+      return;
+    }
+    const epDate = videoInfo?.episodeDate || selectedDate || todayStr;
+    saveDigestCache(epDate, null);
+    saveDigestCache('latest_marketcall', null);
+    setDigest(null);
+    fetchDigest(true, epDate);
+  }, [isAdmin, onOpenAdmin, videoInfo, selectedDate, todayStr, fetchDigest]);
 
   /* Try to get track record for the guest */
   const trackRecord = digest?.guest ? getGuestTrackRecord(digest.guest) : null;
@@ -725,7 +845,7 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
               <div className="flex flex-wrap items-center justify-center gap-3">
                 <button
                   type="button"
-                  onClick={handleBackToLastSaved}
+                  onClick={() => handleBackToLastSaved()}
                   className="inline-flex items-center gap-2 px-5 py-2.5 bg-accent text-accent-text text-xs font-semibold rounded-full shadow-antigravity hover:bg-accent-hover transition-all cursor-pointer"
                 >
                   View Last Published Digest
@@ -871,92 +991,6 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
     );
   }
 
-  /* Helper to return directly to Today's date without corrupting date headers */
-  const handleGoToToday = () => {
-    setSelectedDate(todayStr);
-    const todayCached = getDigestCache(todayStr);
-    if (todayCached && todayCached.digest) {
-      setDigest(todayCached.digest);
-      setVideoInfo({
-        videoId: todayCached.videoId || '',
-        videoTitle: todayCached.videoTitle || `BNN Bloomberg MarketCall (${todayStr})`,
-        episodeDate: todayStr,
-      });
-    } else {
-      setDigest(null);
-      setVideoInfo({
-        videoId: '',
-        videoTitle: `BNN Bloomberg Market Call (${todayStr})`,
-        episodeDate: todayStr,
-      });
-    }
-    setError(null);
-  };
-
-  /* Helper to load the most recent saved digest from history */
-  const handleBackToLastSaved = async () => {
-    // 1. Instantaneous restore from in-memory history episodes
-    if (historyEpisodes && historyEpisodes.length > 0) {
-      const latestMem = historyEpisodes.find((h) => h && h.digest);
-      if (latestMem && latestMem.digest) {
-        const epDate = latestMem.episodeDate || todayStr;
-        setSelectedDate(epDate);
-        setDigest(latestMem.digest);
-        setVideoInfo({
-          videoId: latestMem.videoId || '',
-          videoTitle: latestMem.videoTitle || `BNN Bloomberg MarketCall (${epDate})`,
-          episodeDate: epDate,
-        });
-        setError(null);
-        return;
-      }
-    }
-
-    // 2. Instantaneous restore from localStorage cache
-    const cachedLatest = getDigestCache('latest_marketcall');
-    if (cachedLatest && cachedLatest.digest) {
-      const epDate = cachedLatest.episodeDate || todayStr;
-      setSelectedDate(epDate);
-      setDigest(cachedLatest.digest);
-      setVideoInfo({
-        videoId: cachedLatest.videoId || '',
-        videoTitle: cachedLatest.videoTitle || `BNN Bloomberg MarketCall (${epDate})`,
-        episodeDate: epDate,
-      });
-      setError(null);
-      return;
-    }
-
-    // 3. Fallback to API fetch if memory and cache are empty
-    try {
-      setLoading(true);
-      const res = await fetch('/api/marketcall-history?limit=10');
-      if (res.ok) {
-        const data = await res.json();
-        if (data && Array.isArray(data.history) && data.history.length > 0) {
-          const latestItem = data.history.find((h) => h && h.digest);
-          if (latestItem && latestItem.digest) {
-            const epDate = latestItem.episodeDate || todayStr;
-            setSelectedDate(epDate);
-            setDigest(latestItem.digest);
-            setVideoInfo({
-              videoId: latestItem.videoId || '',
-              videoTitle: latestItem.videoTitle || `BNN Bloomberg MarketCall (${epDate})`,
-              episodeDate: epDate,
-            });
-            setError(null);
-            return;
-          }
-        }
-      }
-    } catch (err) {
-      console.warn('[DigestView] Failed to load latest saved episode:', err);
-    } finally {
-      setLoading(false);
-    }
-    handleGoToToday();
-  };
-
   /* ── No digest loaded (unsaved date or initial state) — show explicit generation prompt ── */
   if (!digest) {
     const isUnsavedDate = selectedDate && selectedDate !== todayStr;
@@ -967,7 +1001,7 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
           <div className="absolute top-4 left-4 flex items-center gap-2">
             <button
               type="button"
-              onClick={handleBackToLastSaved}
+              onClick={() => handleBackToLastSaved()}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-surface-elevated hover:bg-surface-elevated/80 text-dim hover:text-prime text-xs font-medium rounded-xl transition-all cursor-pointer shadow-sm group"
               title="Return to most recent saved episode in history"
             >
@@ -980,7 +1014,7 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
             {isUnsavedDate && (
               <button
                 type="button"
-                onClick={handleGoToToday}
+                onClick={() => handleGoToToday()}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-surface-elevated hover:bg-surface-elevated/80 text-dim hover:text-prime text-xs font-medium rounded-xl transition-all cursor-pointer shadow-sm"
                 title="Go to Today's date"
               >
@@ -1056,7 +1090,7 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
               <>
                 <button
                   type="button"
-                  onClick={handleBackToLastSaved}
+                  onClick={() => handleBackToLastSaved()}
                   className="inline-flex items-center gap-2 px-6 py-3 bg-accent text-accent-text text-xs font-semibold rounded-full shadow-antigravity hover:bg-accent-hover transition-all cursor-pointer"
                 >
                   <span>View Latest Published Digest</span>
@@ -1075,44 +1109,6 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
       </div>
     );
   }
-
-  const handleSelectHistoricalDigest = (historicalItem) => {
-    if (historicalItem?.isTodayTrigger) {
-      handleCheckNewer();
-      return;
-    }
-    const epDate = historicalItem?.episodeDate || todayStr;
-    setSelectedDate(epDate);
-
-    if (historicalItem && historicalItem.digest) {
-      setDigest(historicalItem.digest);
-      setVideoInfo({
-        videoId: historicalItem.videoId,
-        videoTitle: historicalItem.videoTitle,
-        episodeDate: epDate,
-      });
-    } else if (epDate) {
-      setVideoInfo({
-        videoId: '',
-        videoTitle: `BNN Bloomberg Market Call (${epDate})`,
-        episodeDate: epDate,
-      });
-      setDigest(null);
-      /* Do NOT auto-fetch on unsaved dates; user will confirm via prompt screen */
-    }
-  };
-
-  const handleRenewDigest = () => {
-    if (!isAdmin) {
-      if (onOpenAdmin) onOpenAdmin();
-      return;
-    }
-    const epDate = videoInfo?.episodeDate || selectedDate || todayStr;
-    saveDigestCache(epDate, null);
-    saveDigestCache('latest_marketcall', null);
-    setDigest(null);
-    fetchDigest(true, epDate);
-  };
 
   /**
    * Helper to split text into real sentences without breaking on common abbreviations
@@ -1280,7 +1276,7 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
             {isAdmin && (
               <button
                 type="button"
-                onClick={handleRenewDigest}
+                onClick={() => handleRenewDigest()}
                 className="h-8 px-3.5 inline-flex items-center gap-2 bg-surface-card hover:bg-surface-elevated rounded-full text-xs font-medium text-prime shadow-antigravity transition-all hover:scale-[1.01] active:scale-[0.99] cursor-pointer shrink-0 group"
                 title="Re-generate a fresh AI digest for this episode"
               >
@@ -1294,7 +1290,7 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
             {/* Copy All Summary Button */}
             <button
               type="button"
-              onClick={handleCopyAllText}
+              onClick={() => handleCopyAllText()}
               className="h-8 px-3.5 inline-flex items-center gap-2 bg-surface-card hover:bg-surface-elevated rounded-full text-xs font-medium text-prime shadow-antigravity transition-all hover:scale-[1.01] active:scale-[0.99] cursor-pointer shrink-0 group"
               title="Copy full AI digest text & picks with [BUY], [SELL], [HOLD], [UNSURE] flags to clipboard"
             >
@@ -1372,7 +1368,7 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
                 </span>
                 <button
                   type="button"
-                  onClick={handleCheckVideo}
+                  onClick={() => handleCheckVideo()}
                   disabled={isCheckingVideo}
                   className="text-[11px] text-accent hover:text-accent-hover font-medium flex items-center gap-1 cursor-pointer transition-colors text-left"
                   title="Check if BNN Bloomberg uploaded today's video to YouTube"
@@ -1452,7 +1448,7 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onScoreTicker
           {isAdmin && (
             <button
               type="button"
-              onClick={handleRenewDigest}
+              onClick={() => handleRenewDigest()}
               className="px-3.5 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-xs font-semibold rounded-xl transition-all cursor-pointer shrink-0 border border-amber-500/30 flex items-center gap-1.5"
               title="Force re-fetch clean broadcast audio from RSS"
             >
