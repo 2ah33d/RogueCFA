@@ -626,6 +626,124 @@ test('getLatestMarketCallDateStr and broadcast live/weekend guards handle 12:00-
   assert.equal(isWeekendDateStr('2026-11-02'), false, 'Monday Nov 2 is a weekday');
 });
 
+test('Groq Whisper dual-model configuration enforces >= 240s safety margin under 1800s ASPH limit and excludes deprecated distil-whisper', async () => {
+  const {
+    ACTIVE_GROQ_WHISPER_MODELS,
+    GROQ_SAFE_PART_MAX_SECONDS,
+    getCurrentTorontoDateInfo,
+  } = await import('../api/_pipeline.js');
+
+  assert.deepEqual(ACTIVE_GROQ_WHISPER_MODELS, ['whisper-large-v3-turbo', 'whisper-large-v3']);
+  assert.ok(!ACTIVE_GROQ_WHISPER_MODELS.includes('distil-whisper-large-v3-en'));
+  assert.ok(GROQ_SAFE_PART_MAX_SECONDS <= 1560, 'Each part must stay >= 240s safely below Groq 1800s ASPH cap');
+
+  // At 12:28 PM EST (17:28 UTC on Monday Nov 2, 2026), getCurrentTorontoDateInfo returns today's ET date for mid-show Part 1 webhook
+  const midShow = getCurrentTorontoDateInfo(new Date('2026-11-02T17:28:30Z'));
+  assert.equal(midShow.todayEtStr, '2026-11-02');
+  assert.equal(midShow.hour, 12);
+  assert.equal(midShow.minute, 28);
+});
+
+test('splitM4aBufferToAdtsParts splits >1-hour M4A container into two <= 1560s ADTS AAC streams and keeps short M4A intact', async () => {
+  const { splitM4aBufferToAdtsParts } = await import('../api/_pipeline.js');
+
+  // Build minimal valid ISO-BMFF (M4A) container with synthetic AAC frames
+  function buildMockM4a(durationSeconds, sampleRate = 44100) {
+    const sampleCount = Math.floor((durationSeconds * sampleRate) / 1024);
+    const frameByteLen = 8;
+    const box = (type, payload) => {
+      const b = Buffer.alloc(8 + payload.length);
+      b.writeUInt32BE(b.length, 0);
+      b.write(type, 4, 4, 'ascii');
+      payload.copy(b, 8);
+      return b;
+    };
+
+    const ftyp = box('ftyp', Buffer.from('M4A \x00\x00\x02\x00isomiso2', 'binary'));
+    const mdatPayload = Buffer.alloc(sampleCount * frameByteLen, 0x55);
+    const mdat = box('mdat', mdatPayload);
+    const mdatDataOffset = ftyp.length + 8;
+
+    const mdhdPayload = Buffer.alloc(24);
+    mdhdPayload.writeUInt32BE(sampleRate, 12);
+    mdhdPayload.writeUInt32BE(sampleCount * 1024, 16);
+    const mdhd = box('mdhd', mdhdPayload);
+
+    const stszPayload = Buffer.alloc(12);
+    stszPayload.writeUInt32BE(frameByteLen, 4); // fixed sample size
+    stszPayload.writeUInt32BE(sampleCount, 8);
+    const stsz = box('stsz', stszPayload);
+
+    const stscPayload = Buffer.alloc(20);
+    stscPayload.writeUInt32BE(1, 4);
+    stscPayload.writeUInt32BE(1, 8);
+    stscPayload.writeUInt32BE(sampleCount, 12);
+    stscPayload.writeUInt32BE(1, 16);
+    const stsc = box('stsc', stscPayload);
+
+    const stcoPayload = Buffer.alloc(12);
+    stcoPayload.writeUInt32BE(1, 4);
+    stcoPayload.writeUInt32BE(mdatDataOffset, 8);
+    const stco = box('stco', stcoPayload);
+
+    const stbl = box('stbl', Buffer.concat([stsz, stsc, stco]));
+    const minf = box('minf', stbl);
+    const mdia = box('mdia', Buffer.concat([mdhd, minf]));
+    const trak = box('trak', mdia);
+    const moov = box('moov', trak);
+    const full = Buffer.concat([ftyp, mdat, moov]);
+    return full.buffer.slice(full.byteOffset, full.byteOffset + full.byteLength);
+  }
+
+  // 1. Short pre-split part (1,420s < 1,620s) stays untouched as 1 M4A chunk
+  const shortParts = splitM4aBufferToAdtsParts(buildMockM4a(1420), 1560);
+  assert.equal(shortParts.length, 1);
+  assert.equal(shortParts[0].ext, 'm4a');
+  assert.ok(shortParts[0].durationSec <= 1421);
+
+  // 2. Full 3,690s (61.5m) broadcast splits into 2 ADTS AAC parts each <= 1,560s
+  const longParts = splitM4aBufferToAdtsParts(buildMockM4a(3690), 1560);
+  assert.equal(longParts.length, 2);
+  for (const part of longParts) {
+    assert.equal(part.ext, 'aac');
+    assert.ok(part.durationSec <= 1560.5, `Part duration ${part.durationSec}s must not exceed 1560s`);
+    const bytes = new Uint8Array(part.buffer);
+    assert.equal(bytes[0], 0xFF, 'ADTS syncword byte 0 must be 0xFF');
+    assert.equal(bytes[1] & 0xF0, 0xF0, 'ADTS syncword upper nibble byte 1 must be 0xF0');
+  }
+});
+
+test('transcribeAudioChunkWithGroq automatically fails over to alternate Whisper model on HTTP 413/429', async () => {
+  const { transcribeAudioChunkWithGroq } = await import('../api/_pipeline.js');
+
+  const origFetch = globalThis.fetch;
+  const attemptedModels = [];
+  globalThis.fetch = async (_url, opts) => {
+    const model = opts.body.get('model');
+    attemptedModels.push(model);
+    if (model === 'whisper-large-v3-turbo') {
+      return new Response(JSON.stringify({ error: { message: 'ASPH Limit 1800 exceeded', code: 'rate_limit_exceeded' } }), { status: 413 });
+    }
+    return new Response(JSON.stringify({ text: 'Welcome to Market Call with Mike Philbrick discussing ETFs.' }), { status: 200 });
+  };
+
+  try {
+    const res = await transcribeAudioChunkWithGroq(
+      new Uint8Array([1, 2, 3]).buffer,
+      'part1.m4a',
+      'audio/mp4',
+      'gsk_test_valid_key_prefix',
+      'whisper-large-v3-turbo'
+    );
+    assert.deepEqual(attemptedModels, ['whisper-large-v3-turbo', 'whisper-large-v3']);
+    assert.equal(res.modelUsed, 'whisper-large-v3');
+    assert.ok(res.text.includes('Mike Philbrick'));
+    assert.equal(res.error, null);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 
 
 

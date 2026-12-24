@@ -56,9 +56,11 @@ export default async function handler(req, res) {
       error = dbRes.error;
 
       if (storageRes?.data && Array.isArray(storageRes.data)) {
-        availableAudioDates = storageRes.data
-          .map((f) => f.name?.match(/marketcall-(\d{4}-\d{2}-\d{2})\.m4a/)?.[1])
-          .filter(Boolean)
+        availableAudioDates = [...new Set(
+          storageRes.data
+            .map((f) => f.name?.match(/^marketcall-(\d{4}-\d{2}-\d{2})(?:-part[12])?\.m4a$/)?.[1])
+            .filter(Boolean)
+        )]
           .sort()
           .reverse();
       }

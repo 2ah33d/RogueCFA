@@ -20,6 +20,8 @@ import {
   callLLM,
   extractJSON,
   getLatestMarketCallDateStr,
+  getCurrentTorontoDateInfo,
+  transcribeAudioChunkWithGroq,
   sanitizeAnalystName,
   resolveAnalystName,
   sanitizeDigestResult,
@@ -55,29 +57,140 @@ export default async function handler(req, res) {
   }
 
   /* ── Parse Request Body Payload ── */
-  const { show, raw_text, rawText, segments, audioUrl, audio_url, episodeDate, audioSizeMb } = req.body || {};
+  const {
+    show,
+    raw_text,
+    rawText,
+    segments,
+    audioUrl,
+    audio_url,
+    part,
+    part1AudioUrl,
+    part2AudioUrl,
+    archiveAudioUrl,
+    episodeDate,
+    audioSizeMb,
+    audioDurationSec,
+  } = req.body || {};
   const fullText = raw_text || rawText || '';
-  const targetAudioUrl = audioUrl || audio_url || '';
+  const targetAudioUrl = audioUrl || audio_url || part2AudioUrl || part1AudioUrl || '';
+  const partNumber = Number(part) || 0;
 
   const latestValidDateStr = getLatestMarketCallDateStr();
-  const rawDate = episodeDate && /^\d{4}-\d{2}-\d{2}$/.test(episodeDate) ? episodeDate : latestValidDateStr;
-  const todayStr = rawDate > latestValidDateStr ? latestValidDateStr : rawDate;
+  const { todayEtStr } = getCurrentTorontoDateInfo();
+  /* Allow authenticated Modal live audio webhooks arriving during the 12:00-13:00 ET broadcast hour to use today's ET date */
+  const maxAllowedDateStr = (targetAudioUrl && todayEtStr > latestValidDateStr) ? todayEtStr : latestValidDateStr;
+  const rawDate = episodeDate && /^\d{4}-\d{2}-\d{2}$/.test(episodeDate) ? episodeDate : maxAllowedDateStr;
+  const todayStr = rawDate > maxAllowedDateStr ? maxAllowedDateStr : rawDate;
   const showName = show || 'Market Call';
   const jobId = `live-${todayStr}`;
+  const audioJobId = `audio-${todayStr}`;
 
-  /* ── Fast Path A: Modal CPU Live Audio Upload Notification ── */
-  if (targetAudioUrl) {
-    console.log(`[api/ingest] Received Modal live capture audio notification for ${todayStr}: ${targetAudioUrl} (${audioSizeMb || 'N/A'} MB)`);
+  /* ── Fast Path A1: Mid-Broadcast Parallel Part 1 Transcription (~12:28:30 PM ET) ── */
+  if (targetAudioUrl && partNumber === 1) {
+    console.log(`[api/ingest] Received mid-broadcast Part 1 audio for ${todayStr}: ${targetAudioUrl} (${audioDurationSec || 'N/A'}s)`);
+    const groqKey = process.env.CRON_GROQ_KEY || process.env.GROQ_API_KEY || '';
+    let part1Text = '';
+    let part1Model = null;
+    let part1Error = null;
+
+    if (groqKey && groqKey.startsWith('gsk_')) {
+      try {
+        const dlRes = await fetch(targetAudioUrl, { signal: AbortSignal.timeout(60000) });
+        if (dlRes.ok) {
+          const p1Buf = await dlRes.arrayBuffer();
+          const tx = await transcribeAudioChunkWithGroq(
+            p1Buf,
+            `marketcall-${todayStr}-part1.m4a`,
+            'audio/mp4',
+            groqKey,
+            'whisper-large-v3-turbo',
+            110000
+          );
+          part1Text = tx.text || '';
+          part1Model = tx.modelUsed;
+          part1Error = tx.error;
+          console.log(`[api/ingest] Mid-broadcast Part 1 Whisper (${part1Model || 'failed'}) produced ${part1Text.length} chars for ${todayStr}`);
+        } else {
+          part1Error = `Part 1 download returned HTTP ${dlRes.status}`;
+        }
+      } catch (p1Err) {
+        part1Error = p1Err.message;
+        console.warn('[api/ingest] Mid-broadcast Part 1 transcription warning:', p1Err.message);
+      }
+    }
+
     try {
       await supabase
         .from('digest_jobs')
         .upsert({
-          id: `audio-${todayStr}`,
+          id: audioJobId,
           episode_date: todayStr,
-          status: 'audio_uploaded',
+          status: part1Text.length >= 100 ? 'part1_transcribed' : 'part1_uploaded',
           result: {
+            part1AudioUrl: targetAudioUrl,
             audioUrl: targetAudioUrl,
+            part1Text,
+            part1Model,
+            part1Error,
+            part1DurationSec: audioDurationSec || null,
             audioSizeMb,
+            episodeDate: todayStr,
+            part1TranscribedAt: part1Text ? new Date().toISOString() : null,
+            uploadedAt: new Date().toISOString(),
+            source: 'modal_live_audio_part1',
+          },
+          error_message: part1Error || null,
+          is_debug: false,
+          video_id: '',
+          video_title: `BNN Bloomberg ${showName} (Live Audio Part 1 - ${todayStr})`,
+          updated_at: new Date().toISOString(),
+        }, { onConflict: 'id' });
+    } catch (dbErr) {
+      console.warn('[api/ingest] Supabase Part 1 upsert warning:', dbErr.message);
+    }
+
+    return res.status(200).json({
+      success: true,
+      status: part1Text.length >= 100 ? 'part1_transcribed' : 'part1_uploaded',
+      episodeDate: todayStr,
+      part: 1,
+      chars: part1Text.length,
+      modelUsed: part1Model,
+      warning: part1Error,
+    });
+  }
+
+  /* ── Fast Path A2: End-of-Broadcast Audio Notification (Part 2 or Full Archive) ── */
+  if (targetAudioUrl) {
+    console.log(`[api/ingest] Received Modal live capture audio notification (part=${partNumber || 'full'}) for ${todayStr}: ${targetAudioUrl}`);
+    try {
+      /* Preserve pre-transcribed part1Text from 12:28:30 PM ET mid-broadcast run! */
+      let existingAudioResult = {};
+      try {
+        const { data: existingRow } = await supabase
+          .from('digest_jobs')
+          .select('result')
+          .eq('id', audioJobId)
+          .maybeSingle();
+        if (existingRow?.result) existingAudioResult = existingRow.result;
+      } catch {
+        /* ignore */
+      }
+
+      await supabase
+        .from('digest_jobs')
+        .upsert({
+          id: audioJobId,
+          episode_date: todayStr,
+          status: existingAudioResult.part1Text ? 'part1_transcribed' : 'audio_uploaded',
+          result: {
+            ...existingAudioResult,
+            audioUrl: archiveAudioUrl || targetAudioUrl,
+            part1AudioUrl: part1AudioUrl || existingAudioResult.part1AudioUrl || null,
+            part2AudioUrl: part2AudioUrl || (partNumber === 2 ? targetAudioUrl : existingAudioResult.part2AudioUrl || null),
+            audioSizeMb,
+            audioDurationSec: audioDurationSec || existingAudioResult.audioDurationSec || null,
             episodeDate: todayStr,
             uploadedAt: new Date().toISOString(),
             source: 'modal_live_audio',
@@ -92,7 +205,7 @@ export default async function handler(req, res) {
       console.warn('[api/ingest] Supabase audio notification upsert warning:', dbErr.message);
     }
 
-    /* Auto-trigger the full digest pipeline (transcription + LLM digest) — keep-alive with waitUntil */
+    /* Auto-trigger the full digest pipeline (Part 2 transcription + Claude Haiku 5.5 synthesis) */
     try {
       const activeSecret = validSecrets[0] || 'roguecfa_live_secret_key_2026';
       const protocol = req.headers['x-forwarded-proto'] || 'https';
@@ -116,8 +229,8 @@ export default async function handler(req, res) {
         }),
         signal: AbortSignal.timeout(290000),
       })
-        .then((res) => {
-          console.log(`[api/ingest] Auto-trigger pipeline responded with status: ${res.status}`);
+        .then((r) => {
+          console.log(`[api/ingest] Auto-trigger pipeline responded with status: ${r.status}`);
         })
         .catch((triggerErr) => {
           console.warn('[api/ingest] Auto-trigger digest pipeline warning:', triggerErr.message);
@@ -126,6 +239,11 @@ export default async function handler(req, res) {
       if (typeof waitUntil === 'function') {
         waitUntil(triggerPromise);
       }
+      /* Ensure the request has been dispatched onto the wire before returning HTTP 200 to Modal */
+      await Promise.race([
+        triggerPromise,
+        new Promise((resolve) => setTimeout(resolve, 1500)),
+      ]);
     } catch (triggerErr) {
       console.warn('[api/ingest] Failed to auto-trigger digest pipeline:', triggerErr.message);
     }

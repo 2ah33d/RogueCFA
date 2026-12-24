@@ -166,21 +166,6 @@ export default async function handler(req, res) {
       });
     }
 
-    if (isBroadcastCurrentlyLiveET(targetDateStr)) {
-      return res.status(200).json({
-        error: 'no_transcript',
-        message: `Today's BNN Market Call broadcast (${targetDateStr}) is currently airing live (12:00 PM – 1:00 PM ET). Live audio capture and AI digest synthesis will complete automatically around 1:02 PM ET.`,
-      });
-    }
-
-    const latestValidBroadcastDate = getLatestMarketCallDateStr();
-    if (targetDateStr > latestValidBroadcastDate) {
-      return res.status(200).json({
-        error: 'no_episode',
-        message: `Market Call episode for ${targetDateStr} has not finished airing yet. Broadcasts air Mon–Fri from 12:00 PM to 1:00 PM ET (9:00 AM – 10:00 AM PT).`,
-      });
-    }
-
     if (!effectiveForce) {
       try {
         const { data: cached } = await supabase
@@ -328,7 +313,24 @@ export default async function handler(req, res) {
       } catch (cacheErr) {
         console.warn('[marketcall-digest] Cache check failed:', cacheErr.message);
       }
-    } else {
+    }
+
+    if (isBroadcastCurrentlyLiveET(targetDateStr)) {
+      return res.status(200).json({
+        error: 'no_transcript',
+        message: `Today's BNN Market Call broadcast (${targetDateStr}) is currently airing live (12:00 PM – 1:00 PM ET). Live audio capture and AI digest synthesis will complete automatically around 1:00 PM ET.`,
+      });
+    }
+
+    const latestValidBroadcastDate = getLatestMarketCallDateStr();
+    if (targetDateStr > latestValidBroadcastDate) {
+      return res.status(200).json({
+        error: 'no_episode',
+        message: `Market Call episode for ${targetDateStr} has not finished airing yet. Broadcasts air Mon–Fri from 12:00 PM to 1:00 PM ET (9:00 AM – 10:00 AM PT).`,
+      });
+    }
+
+    if (effectiveForce) {
       /* Force refresh / Renew: delete error and stale processing jobs for targetDateStr so pipeline runs fresh while preserving completed live captures */
       try {
         await supabase

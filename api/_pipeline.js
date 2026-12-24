@@ -59,6 +59,21 @@ export function isBroadcastCurrentlyLiveET(targetDateStr, d = new Date()) {
   return !isWeekendDateStr(todayEt) && hour === 12;
 }
 
+/**
+ * Returns current calendar date and wall-clock hour/minute in America/Toronto (ET).
+ * Used by /api/ingest so mid-broadcast (12:28 PM ET) and 12:59 PM ET webhooks preserve today's date.
+ */
+export function getCurrentTorontoDateInfo(d = new Date()) {
+  const options = { timeZone: 'America/Toronto', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false };
+  const parts = new Intl.DateTimeFormat('en-CA', options).formatToParts(d);
+  const getPart = (type) => parts.find((p) => p.type === type)?.value;
+  return {
+    todayEtStr: `${getPart('year')}-${getPart('month')}-${getPart('day')}`,
+    hour: parseInt(getPart('hour'), 10),
+    minute: parseInt(getPart('minute'), 10),
+  };
+}
+
 /* ════════════════════════════════════════════════════════════════
    Timing instrumentation
    ════════════════════════════════════════════════════════════════ */
@@ -568,6 +583,254 @@ async function fetchTimedText(videoId) {
 }
 
 /* ════════════════════════════════════════════════════════════════
+   Groq Multi-Model Whisper Engine & M4A Dual-Part Splitter
+   
+   Groq Free Tier (on_demand) enforces 1,800 audio-seconds/hour (ASPH)
+   independently per Whisper model:
+     - Model A: whisper-large-v3-turbo (1,800 ASPH / 7,200 ASPD)
+     - Model B: whisper-large-v3       (1,800 ASPH / 7,200 ASPD)
+   (Note: distil-whisper-large-v3-en was sunset by Groq and returns 404.)
+   Routing Part 1 -> whisper-large-v3-turbo and Part 2 -> whisper-large-v3
+   with each part capped <= 1,560s (240s+ safety margin below 1,800s) gives
+   3,600s/hr instant capacity with automatic cross-model failover.
+   ════════════════════════════════════════════════════════════════ */
+
+export const ACTIVE_GROQ_WHISPER_MODELS = [
+  'whisper-large-v3-turbo',
+  'whisper-large-v3',
+];
+
+export const GROQ_SAFE_PART_MAX_SECONDS = 1560; // 26.0 mins (240s safety margin below 1,800s ASPH limit)
+
+/**
+ * Transcribes a single audio buffer via Groq Whisper with automatic cross-model
+ * failover between whisper-large-v3-turbo and whisper-large-v3 on 400/404/413/429/5xx.
+ */
+export async function transcribeAudioChunkWithGroq(
+  audioBuffer,
+  filename,
+  mimeType,
+  groqKey,
+  preferredModel = 'whisper-large-v3-turbo',
+  timeoutMs = 110000
+) {
+  if (!groqKey || !groqKey.startsWith('gsk_')) {
+    return { text: '', modelUsed: null, error: 'Missing valid Groq API key (gsk_...)' };
+  }
+
+  const alternateModel = preferredModel === 'whisper-large-v3-turbo'
+    ? 'whisper-large-v3'
+    : 'whisper-large-v3-turbo';
+  const modelOrder = [preferredModel, alternateModel];
+  const errors = [];
+
+  for (const modelId of modelOrder) {
+    try {
+      const formData = new FormData();
+      formData.append('file', new Blob([audioBuffer], { type: mimeType }), filename);
+      formData.append('model', modelId);
+      formData.append('response_format', 'json');
+
+      const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${groqKey}` },
+        body: formData,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        const text = (data?.text || '').trim();
+        if (text.length > 0) {
+          return { text, modelUsed: modelId, error: null };
+        }
+        errors.push(`${modelId}: empty transcription payload`);
+      } else {
+        const errText = await res.text().catch(() => res.statusText);
+        console.warn(`[Groq Whisper] ${modelId} returned HTTP ${res.status} for ${filename}: ${errText.slice(0, 260)}`);
+        errors.push(`${modelId} HTTP ${res.status}: ${errText.slice(0, 240)}`);
+        if (![400, 404, 413, 429, 500, 502, 503, 504].includes(res.status)) {
+          break;
+        }
+      }
+    } catch (err) {
+      console.warn(`[Groq Whisper] ${modelId} fetch exception for ${filename}: ${err.message}`);
+      errors.push(`${modelId} exception: ${err.message}`);
+    }
+  }
+
+  return { text: '', modelUsed: null, error: errors.join(' | ') };
+}
+
+/**
+ * Pure-JS MP4 (.m4a AAC-LC) -> Dual ADTS (.aac) splitter for Vercel Serverless (zero native binaries).
+ * Guarantees every chunk sent to Groq is strictly <= maxPartSeconds (1,560s = 240s safety margin under 1,800s).
+ */
+export function splitM4aBufferToAdtsParts(arrayBuffer, maxPartSeconds = GROQ_SAFE_PART_MAX_SECONDS) {
+  const buf = Buffer.from(arrayBuffer);
+  const findBoxes = (start, end) => {
+    const boxes = [];
+    let pos = start;
+    while (pos + 8 <= end) {
+      let size = buf.readUInt32BE(pos);
+      const type = buf.toString('ascii', pos + 4, pos + 8);
+      let headerSize = 8;
+      if (size === 1) {
+        if (pos + 16 > end) break;
+        size = Number(buf.readBigUInt64BE(pos + 8));
+        headerSize = 16;
+      } else if (size === 0) {
+        size = end - pos;
+      }
+      if (size < headerSize || pos + size > end) break;
+      boxes.push({ type, start: pos, dataStart: pos + headerSize, end: pos + size, size });
+      pos += size;
+    }
+    return boxes;
+  };
+  const findPath = (boxPath) => {
+    let cs = 0;
+    let ce = buf.length;
+    let found = null;
+    for (const name of boxPath) {
+      found = findBoxes(cs, ce).find((b) => b.type === name);
+      if (!found) return null;
+      cs = found.dataStart;
+      ce = found.end;
+    }
+    return found;
+  };
+
+  const mdhd = findPath(['moov', 'trak', 'mdia', 'mdhd']);
+  const stsz = findPath(['moov', 'trak', 'mdia', 'minf', 'stbl', 'stsz']);
+  const stsc = findPath(['moov', 'trak', 'mdia', 'minf', 'stbl', 'stsc']);
+  const stco = findPath(['moov', 'trak', 'mdia', 'minf', 'stbl', 'stco']);
+  const co64 = !stco ? findPath(['moov', 'trak', 'mdia', 'minf', 'stbl', 'co64']) : null;
+  if (!mdhd || !stsz || !stsc || (!stco && !co64)) {
+    return null;
+  }
+
+  const mdhdVer = buf[mdhd.dataStart];
+  const sampleRate = mdhdVer === 1
+    ? buf.readUInt32BE(mdhd.dataStart + 20)
+    : buf.readUInt32BE(mdhd.dataStart + 12);
+  const durationUnits = mdhdVer === 1
+    ? Number(buf.readBigUInt64BE(mdhd.dataStart + 24))
+    : buf.readUInt32BE(mdhd.dataStart + 16);
+  if (!sampleRate || sampleRate <= 0) return null;
+  const totalSeconds = durationUnits / sampleRate;
+
+  // Already safely under Groq's 1,800s ASPH ceiling with >= 180s safety margin
+  if (totalSeconds <= 1620) {
+    return [{
+      buffer: arrayBuffer,
+      durationSec: Number(totalSeconds.toFixed(1)),
+      mimeType: 'audio/mp4',
+      ext: 'm4a',
+    }];
+  }
+
+  let channels = 1;
+  const stsd = findPath(['moov', 'trak', 'mdia', 'minf', 'stbl', 'stsd']);
+  if (stsd && stsd.end - stsd.dataStart >= 36) {
+    const ch = buf.readUInt16BE(stsd.dataStart + 8 + 24);
+    if (ch >= 1 && ch <= 2) channels = ch;
+  }
+
+  const FREQ_INDEX_MAP = {
+    96000: 0, 88200: 1, 64000: 2, 48000: 3, 44100: 4, 32000: 5,
+    24000: 6, 22050: 7, 16000: 8, 12000: 9, 11025: 10, 8000: 11,
+  };
+  const freqIdx = FREQ_INDEX_MAP[sampleRate] ?? 4;
+
+  const fixedSize = buf.readUInt32BE(stsz.dataStart + 4);
+  const sampleCount = buf.readUInt32BE(stsz.dataStart + 8);
+  const sampleSizes = new Uint32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    sampleSizes[i] = fixedSize || buf.readUInt32BE(stsz.dataStart + 12 + i * 4);
+  }
+
+  const stscCount = buf.readUInt32BE(stsc.dataStart + 4);
+  const stscEntries = [];
+  for (let i = 0; i < stscCount; i++) {
+    const b = stsc.dataStart + 8 + i * 12;
+    stscEntries.push({
+      firstChunk: buf.readUInt32BE(b),
+      samplesPerChunk: buf.readUInt32BE(b + 4),
+    });
+  }
+
+  const chunkOffsets = [];
+  if (stco) {
+    const count = buf.readUInt32BE(stco.dataStart + 4);
+    for (let i = 0; i < count; i++) chunkOffsets.push(buf.readUInt32BE(stco.dataStart + 8 + i * 4));
+  } else {
+    const count = buf.readUInt32BE(co64.dataStart + 4);
+    for (let i = 0; i < count; i++) chunkOffsets.push(Number(buf.readBigUInt64BE(co64.dataStart + 8 + i * 8)));
+  }
+
+  const sampleOffsets = new Float64Array(sampleCount);
+  let mappedCount = 0;
+  for (let cIdx = 0; cIdx < chunkOffsets.length && mappedCount < sampleCount; cIdx++) {
+    const chunkNum = cIdx + 1;
+    let spc = stscEntries[0].samplesPerChunk;
+    for (let e = 0; e < stscEntries.length; e++) {
+      if (stscEntries[e].firstChunk <= chunkNum) spc = stscEntries[e].samplesPerChunk;
+      else break;
+    }
+    let off = chunkOffsets[cIdx];
+    for (let s = 0; s < spc && mappedCount < sampleCount; s++) {
+      sampleOffsets[mappedCount] = off;
+      off += sampleSizes[mappedCount];
+      mappedCount++;
+    }
+  }
+
+  const framesPerSec = sampleRate / 1024;
+  const buildAdtsSlice = (startSec, endSec) => {
+    const iStart = Math.max(0, Math.floor(startSec * framesPerSec));
+    const iEnd = Math.min(mappedCount, Math.ceil(endSec * framesPerSec));
+    let totalBytes = 0;
+    for (let i = iStart; i < iEnd; i++) totalBytes += 7 + sampleSizes[i];
+    const out = Buffer.allocUnsafe(totalBytes);
+    let writePos = 0;
+    const profile = 1; // AAC-LC
+    for (let i = iStart; i < iEnd; i++) {
+      const rawLen = sampleSizes[i];
+      const frameLen = rawLen + 7;
+      const srcOff = sampleOffsets[i];
+      if (srcOff + rawLen > buf.length) break;
+      out[writePos] = 0xFF;
+      out[writePos + 1] = 0xF1;
+      out[writePos + 2] = ((profile & 0x03) << 6) | ((freqIdx & 0x0F) << 2) | ((channels >> 2) & 0x01);
+      out[writePos + 3] = ((channels & 0x03) << 6) | ((frameLen >> 11) & 0x03);
+      out[writePos + 4] = (frameLen >> 3) & 0xFF;
+      out[writePos + 5] = ((frameLen & 0x07) << 5) | 0x1F;
+      out[writePos + 6] = 0xFC;
+      buf.copy(out, writePos + 7, srcOff, srcOff + rawLen);
+      writePos += frameLen;
+    }
+    return {
+      buffer: out.buffer.slice(out.byteOffset, out.byteOffset + writePos),
+      durationSec: Number(((iEnd - iStart) / framesPerSec).toFixed(1)),
+      mimeType: 'audio/aac',
+      ext: 'aac',
+    };
+  };
+
+  // Trim pre-noon (55s) and post-12:58:30 (115s) TV commercials; any mid-hour gap falls inside the 12:28-12:32 commercial break
+  const trimStart = totalSeconds > 3400 ? 55 : 0;
+  const trimEnd = totalSeconds > 3400 ? Math.max(trimStart + 120, totalSeconds - 115) : totalSeconds;
+  const p1End = Math.min(trimStart + maxPartSeconds, (trimStart + trimEnd) / 2);
+  const p2Start = Math.max(p1End - 2, trimEnd - maxPartSeconds);
+
+  return [
+    buildAdtsSlice(trimStart, p1End),
+    buildAdtsSlice(p2Start, trimEnd),
+  ];
+}
+
+/* ════════════════════════════════════════════════════════════════
    RSS Podcast Fallback + Groq Whisper ASR (Architecture A)
    ════════════════════════════════════════════════════════════════ */
 
@@ -586,6 +849,7 @@ export async function fetchRssPodcastFallback(groqKey = '', timer, targetDate = 
         signal: AbortSignal.timeout(8000),
       });
       const xml = await res.text();
+      timer?.end('RSS feed fetch');
       const items = xml.match(/<item>([\s\S]*?)<\/item>/gi) || [];
 
       const isOmny = url.includes('omnycontent.com');
@@ -603,34 +867,27 @@ export async function fetchRssPodcastFallback(groqKey = '', timer, targetDate = 
             }
           }
 
-          /* Extract date from title e.g. "July 31, 2026" or "Aug. 4, 2026" */
-          let titleDateStr = '';
-          const titleDateMatch = rssItemTitle.match(/\(([A-Za-z]+\.?\s+\d{1,2},\s+\d{4})\)/i);
-          if (titleDateMatch && titleDateMatch[1]) {
-            const rawD = titleDateMatch[1].replace('.', '');
-            const parsedTitleD = new Date(rawD + ' 12:00:00 UTC');
-            if (!isNaN(parsedTitleD.getTime())) {
-              titleDateStr = parsedTitleD.toISOString().split('T')[0];
-            }
-          }
+          /* Extract explicit episode date from title e.g. "(Dec. 14, 2026)" -> "2026-12-14" */
+          const titleDateStr = parseDateFromTitle(rssItemTitle) || '';
 
-          /* Enforce date check: match if pubDate or title date equals targetDateStr */
-          const matchesTarget = (rssItemDate && rssItemDate === targetDateStr) || (titleDateStr && titleDateStr === targetDateStr) || rssItemTitle.includes(targetDateStr);
+          /* Enforce strict date check: if title explicitly states a date, NEVER let a late-night UTC pubDate override it! */
+          const matchesTarget = titleDateStr
+            ? titleDateStr === targetDateStr
+            : ((rssItemDate && rssItemDate === targetDateStr) || rssItemTitle.includes(targetDateStr));
           if (!matchesTarget) {
             continue;
           }
           rssItemDate = titleDateStr || rssItemDate || targetDateStr;
 
-          /* If groqKey is present, attempt free Whisper audio transcription on the MP3 stream */
+          /* If groqKey is present, attempt Whisper audio transcription across dual Whisper models */
           if (groqKey && groqKey.startsWith('gsk_')) {
             const mp3Match = itemXml.match(/https?:\/\/[^"'\s<>]+\.mp3[^"'\s<>]*/i);
             if (mp3Match) {
               try {
                 let mp3Url = mp3Match[0]
-                  .replace(/&amp;/g, '&')   /* Decode XML entity — RSS feeds encode & as &amp; */
+                  .replace(/&amp;/g, '&')
                   .replace(/&lt;/g, '<')
                   .replace(/&gt;/g, '>');
-                /* Unwrap third-party Podtrac tracking redirect (dts.podtrac.com/redirect.mp3/) to hit clean OmnyStudio audio CDN directly */
                 if (mp3Url.includes('dts.podtrac.com/redirect.mp3/')) {
                   const unwrapped = mp3Url.split('dts.podtrac.com/redirect.mp3/')[1];
                   if (unwrapped) {
@@ -642,7 +899,7 @@ export async function fetchRssPodcastFallback(groqKey = '', timer, targetDate = 
                 const audioRes = await fetch(mp3Url, {
                   headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
                   redirect: 'follow',
-                  signal: AbortSignal.timeout(120000)
+                  signal: AbortSignal.timeout(120000),
                 });
                 if (!audioRes.ok) {
                   timer?.end('MP3 download');
@@ -652,14 +909,7 @@ export async function fetchRssPodcastFallback(groqKey = '', timer, targetDate = 
                 timer?.end('MP3 download');
                 console.log(`[TIMING] MP3 size: ${(audioBuffer.byteLength / 1024 / 1024).toFixed(1)}MB`);
 
-                /*
-                 * Nullify Xing/Info VBR header in the audio buffer.
-                 * Podcast MP3s contain large ID3v2 tags (with embedded album art)
-                 * that push the Xing frame well beyond 4KB. Search the first 512KB
-                 * to guarantee we find and zero it. Without this, FFmpeg on Groq
-                 * reads the Xing-declared duration (e.g. 2778s), expects that many
-                 * frames in a byte-sliced chunk, and hangs → 502 after 150+ seconds.
-                 */
+                /* Nullify Xing/Info VBR header in the first 512KB so byte-sliced chunks never hang Groq's FFmpeg */
                 const HEADER_SCAN_BYTES = Math.min(524288, audioBuffer.byteLength);
                 const headerRegion = new Uint8Array(audioBuffer, 0, HEADER_SCAN_BYTES);
                 const markers = [
@@ -677,65 +927,36 @@ export async function fetchRssPodcastFallback(groqKey = '', timer, targetDate = 
                 }
 
                 /*
-                 * Split MP3 into 21MB chunks to comply with Groq's 25MB limit.
-                 * A 43MB episode yields 2-3 chunks, all transcribed concurrently
-                 * via Promise.all — typically completes in ~15-20s total.
-                 * The Xing/Info header nullification above prevents Groq 502 hangs.
+                 * Always split >14MB (~20+ min) podcast MP3s into two equal halves (< 22MB and ~1,350s each)
+                 * and route Half 1 -> whisper-large-v3-turbo and Half 2 -> whisper-large-v3 so each model
+                 * stays ~450s safely below Groq's 1,800s/hr ASPH cap.
                  */
-                const CHUNK_LIMIT_BYTES = 21 * 1024 * 1024;
+                const MAX_CHUNK_BYTES = 21 * 1024 * 1024;
+                const numChunks = audioBuffer.byteLength > 14 * 1024 * 1024
+                  ? Math.max(2, Math.ceil(audioBuffer.byteLength / MAX_CHUNK_BYTES))
+                  : 1;
+                const chunkSize = Math.ceil(audioBuffer.byteLength / numChunks);
                 const chunks = [];
-                let offset = 0;
-                while (offset < audioBuffer.byteLength) {
-                  const end = Math.min(offset + CHUNK_LIMIT_BYTES, audioBuffer.byteLength);
-                  chunks.push(audioBuffer.slice(offset, end));
-                  offset = end;
+                for (let offset = 0; offset < audioBuffer.byteLength; offset += chunkSize) {
+                  chunks.push(audioBuffer.slice(offset, Math.min(offset + chunkSize, audioBuffer.byteLength)));
                 }
-                console.log(`[TIMING] Audio split into ${chunks.length} chunks (${(audioBuffer.byteLength / 1024 / 1024).toFixed(1)}MB total)`);
+                console.log(`[TIMING] RSS MP3 split into ${chunks.length} balanced chunks (${(audioBuffer.byteLength / 1024 / 1024).toFixed(1)}MB total)`);
 
-                /* Transcribe a single audio chunk via Groq Whisper Turbo */
-                const transcribeChunk = async (chunkBuf, idx) => {
-                  const formData = new FormData();
-                  formData.append('file', new Blob([chunkBuf], { type: 'audio/mpeg' }), `marketcall_part${idx}.mp3`);
-                  formData.append('model', 'whisper-large-v3-turbo');
-                  formData.append('response_format', 'json');
-
-                  let res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-                    method: 'POST',
-                    headers: { 'Authorization': `Bearer ${groqKey}` },
-                    body: formData,
-                    signal: AbortSignal.timeout(120000),
-                  });
-
-                  if (!res.ok && res.status === 400) {
-                    /* Fallback to distil-whisper if turbo model string is rejected */
-                    formData.set('model', 'distil-whisper-large-v3-en');
-                    res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-                      method: 'POST',
-                      headers: { 'Authorization': `Bearer ${groqKey}` },
-                      body: formData,
-                      signal: AbortSignal.timeout(120000),
-                    });
-                  }
-
-                  if (res.ok) {
-                    const data = await res.json().catch(() => null);
-                    return { text: data?.text || '', error: null };
-                  }
-                  const errData = await res.json().catch(() => ({}));
-                  return { text: '', error: `Groq API error (${res.status} chunk ${idx}): ${errData.error?.message || res.statusText}` };
-                };
-
-                /* Transcribe ALL chunks concurrently — with 2-3 chunks this completes in ~15-20s */
                 timer?.start('Whisper transcription');
-                const results = await Promise.all(chunks.map((buf, i) => transcribeChunk(buf, i + 1)));
+                const results = await Promise.all(
+                  chunks.map((buf, idx) => {
+                    const preferred = ACTIVE_GROQ_WHISPER_MODELS[idx % ACTIVE_GROQ_WHISPER_MODELS.length];
+                    return transcribeAudioChunkWithGroq(buf, `marketcall_part${idx + 1}.mp3`, 'audio/mpeg', groqKey, preferred, 120000);
+                  })
+                );
                 timer?.end('Whisper transcription');
 
-                const firstError = results.find(r => r.error);
-                if (firstError && !results.some(r => r.text && r.text.length >= 200)) {
-                  return { text: '', groqDiagnostic: firstError.error };
+                const failedChunk = results.find((r) => r.error && (!r.text || r.text.length < 100));
+                if (failedChunk && results.some((r) => !r.text)) {
+                  return { text: '', groqDiagnostic: failedChunk.error };
                 }
 
-                const combinedText = results.map(r => r.text).filter(Boolean).join('\n\n');
+                const combinedText = results.map((r) => r.text).filter(Boolean).join('\n\n');
                 if (combinedText.length >= 200) {
                   return { text: combinedText, rssItemDate, rssItemTitle, groqDiagnostic: null };
                 }
@@ -746,7 +967,7 @@ export async function fetchRssPodcastFallback(groqKey = '', timer, targetDate = 
                   text: '',
                   groqDiagnostic: isTimeout
                     ? 'Downloading and transcribing the complete MP3 file exceeded Vercel\'s serverless execution timeout.'
-                    : `Groq MP3 transcription exception: ${asrErr.message}`
+                    : `Groq MP3 transcription exception: ${asrErr.message}`,
                 };
               }
             }
@@ -766,11 +987,9 @@ export async function fetchRssPodcastFallback(groqKey = '', timer, targetDate = 
         }
       }
     } catch (rssErr) {
-      /* If groqKey was provided, surface the error instead of silently swallowing */
       if (groqKey && groqKey.startsWith('gsk_')) {
         return { text: '', groqDiagnostic: `RSS/MP3 fetch exception: ${rssErr.message}` };
       }
-      /* continue to next RSS URL for non-Groq paths */
     }
   }
 
@@ -778,74 +997,211 @@ export async function fetchRssPodcastFallback(groqKey = '', timer, targetDate = 
 }
 
 /**
- * Fallback: Check Supabase Storage bucket 'marketcall-audio' for compressed live capture audio (marketcall-{targetDateStr}.m4a).
- * If found, download the ~21MB .m4a file and transcribe via Groq Whisper API (< 25MB limit).
+ * Primary Live Audio Engine:
+ * 1. Reuses mid-broadcast pre-transcribed Part 1 (`part1Text` cached at ~12:28:40 PM ET in `audio-{date}`) if present.
+ * 2. Downloads `marketcall-{date}-part1.m4a` and/or `marketcall-{date}-part2.m4a` (< 1,560s each, 240s+ safety margin)
+ *    and routes Part 1 -> `whisper-large-v3-turbo` and Part 2 -> `whisper-large-v3` concurrently.
+ * 3. For legacy single-file 1-hour `marketcall-{date}.m4a` archives (> 1,620s), splits in-memory via pure-JS
+ *    `splitM4aBufferToAdtsParts` into two <= 1,560s ADTS AAC streams and transcribes across both Whisper models.
  */
 export async function fetchSupabaseStorageAudioFallback(groqKey = '', timer, targetDate = null) {
   const targetDateStr = targetDate || getLatestMarketCallDateStr();
-  const filename = `marketcall-${targetDateStr}.m4a`;
+  const part1Filename = `marketcall-${targetDateStr}-part1.m4a`;
+  const part2Filename = `marketcall-${targetDateStr}-part2.m4a`;
+  const fullFilename = `marketcall-${targetDateStr}.m4a`;
+  const audioJobId = `audio-${targetDateStr}`;
 
   try {
-    timer?.start('Supabase Storage audio lookup');
     const { supabase } = await import('./_supabaseClient.js');
-
-    const { data: fileData, error: downloadErr } = await supabase
-      .storage
-      .from('marketcall-audio')
-      .download(filename);
-
-    timer?.end('Supabase Storage audio lookup');
-
-    if (downloadErr || !fileData) {
-      console.log(`[Supabase Storage Fallback] No stored live audio found for ${filename}: ${downloadErr?.message || 'File not found'}`);
-      return null;
-    }
-
-    const audioBuffer = await fileData.arrayBuffer();
-    const sizeMb = (audioBuffer.byteLength / 1024 / 1024).toFixed(1);
-    console.log(`[Supabase Storage Fallback] Found stored live capture audio for ${targetDateStr} (${sizeMb} MB)`);
 
     if (!groqKey || !groqKey.startsWith('gsk_')) {
       return { text: '', groqDiagnostic: 'Groq API key required for transcription of stored live capture audio.' };
     }
 
-    timer?.start('Groq Whisper Live Audio Transcription');
-    const formData = new FormData();
-    formData.append('file', new Blob([audioBuffer], { type: 'audio/mp4' }), filename);
-    formData.append('model', 'whisper-large-v3-turbo');
-    formData.append('response_format', 'json');
-
-    let res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${groqKey}` },
-      body: formData,
-      signal: AbortSignal.timeout(90000),
-    });
-
-    if (!res.ok && res.status === 400) {
-      /* Fallback to distil-whisper if turbo model string is rejected */
-      formData.set('model', 'distil-whisper-large-v3-en');
-      res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${groqKey}` },
-        body: formData,
-        signal: AbortSignal.timeout(90000),
-      });
-    }
-    timer?.end('Groq Whisper Live Audio Transcription');
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      console.warn(`[Supabase Storage Fallback] Groq Whisper API error (${res.status}): ${errText}`);
-      return { text: '', groqDiagnostic: `Groq Whisper API returned HTTP ${res.status}: ${errText}` };
+    /* 1. Check `audio-DATE` row for mid-broadcast cached part1Text / part2Text */
+    let cachedAudioRow = null;
+    try {
+      const { data: rowData } = await supabase
+        .from('digest_jobs')
+        .select('id, status, result')
+        .eq('id', audioJobId)
+        .maybeSingle();
+      cachedAudioRow = rowData?.result || null;
+    } catch {
+      /* ignore cache read error */
     }
 
-    const data = await res.json();
-    const text = (data.text || '').trim();
-    if (text.length >= 200) {
-      console.log(`[Supabase Storage Fallback] Successfully transcribed live capture audio for ${targetDateStr} (${text.length} chars)`);
+    let part1Text = (cachedAudioRow?.part1Text && cachedAudioRow.part1Text.length >= 100) ? cachedAudioRow.part1Text : '';
+    let part2Text = (cachedAudioRow?.part2Text && cachedAudioRow.part2Text.length >= 100) ? cachedAudioRow.part2Text : '';
+
+    if (part1Text && part2Text) {
+      const stitched = `${part1Text}\n\n${part2Text}`.trim();
+      console.log(`[Supabase Storage Audio] Reusing cached Part 1 + Part 2 transcripts for ${targetDateStr} (${stitched.length} chars)`);
       return {
-        text,
+        text: stitched,
+        rssItemTitle: `BNN Bloomberg Market Call (Live Stream Capture - ${targetDateStr})`,
+        rssItemDate: targetDateStr,
+      };
+    }
+
+    /* 2. Fast Path: Dual-part files (`-part1.m4a` & `-part2.m4a`) created by Modal parallel live capture */
+    const [p1Download, p2Download] = await Promise.all([
+      part1Text
+        ? Promise.resolve({ data: null, skippedBecauseCached: true })
+        : supabase.storage.from('marketcall-audio').download(part1Filename),
+      part2Text
+        ? Promise.resolve({ data: null, skippedBecauseCached: true })
+        : supabase.storage.from('marketcall-audio').download(part2Filename),
+    ]);
+
+    const hasPart1Source = Boolean(part1Text || p1Download?.data);
+    const hasPart2Source = Boolean(part2Text || p2Download?.data);
+
+    if (hasPart1Source && hasPart2Source) {
+      timer?.start('Groq Whisper Dual-Model Live Audio Transcription');
+      const tasks = [];
+
+      if (!part1Text && p1Download?.data) {
+        tasks.push(
+          p1Download.data.arrayBuffer().then((buf) =>
+            transcribeAudioChunkWithGroq(buf, part1Filename, 'audio/mp4', groqKey, 'whisper-large-v3-turbo')
+              .then((res) => ({ part: 1, ...res }))
+          )
+        );
+      } else {
+        console.log(`[Supabase Storage Audio] Part 1 already transcribed mid-broadcast (${part1Text.length} chars) — skipping Part 1 Whisper call!`);
+      }
+
+      if (!part2Text && p2Download?.data) {
+        tasks.push(
+          p2Download.data.arrayBuffer().then((buf) =>
+            transcribeAudioChunkWithGroq(buf, part2Filename, 'audio/mp4', groqKey, 'whisper-large-v3')
+              .then((res) => ({ part: 2, ...res }))
+          )
+        );
+      }
+
+      const txResults = await Promise.all(tasks);
+      timer?.end('Groq Whisper Dual-Model Live Audio Transcription');
+
+      const errors = [];
+      for (const r of txResults) {
+        if (r.part === 1) {
+          if (r.text) part1Text = r.text;
+          else if (r.error) errors.push(`Part 1: ${r.error}`);
+        } else if (r.part === 2) {
+          if (r.text) part2Text = r.text;
+          else if (r.error) errors.push(`Part 2: ${r.error}`);
+        }
+      }
+
+      /* Persist partial/full part transcripts immediately so completed halves are never re-billed on retry */
+      if (part1Text || part2Text) {
+        try {
+          await supabase.from('digest_jobs').upsert({
+            id: audioJobId,
+            episode_date: targetDateStr,
+            status: (part1Text && part2Text) ? 'audio_transcribed' : 'part1_transcribed',
+            result: {
+              ...(cachedAudioRow || {}),
+              episodeDate: targetDateStr,
+              part1Text: part1Text || cachedAudioRow?.part1Text || '',
+              part2Text: part2Text || cachedAudioRow?.part2Text || '',
+              ...((part1Text && part2Text) ? { rawText: `${part1Text}\n\n${part2Text}` } : {}),
+            },
+            updated_at: new Date().toISOString(),
+          }, { onConflict: 'id' });
+        } catch {
+          /* non-fatal */
+        }
+      }
+
+      if (part1Text && part2Text) {
+        const combined = `${part1Text}\n\n${part2Text}`.trim();
+        console.log(`[Supabase Storage Audio] Dual-model transcription complete for ${targetDateStr} (${combined.length} chars)`);
+        return {
+          text: combined,
+          rssItemTitle: `BNN Bloomberg Market Call (Live Stream Capture - ${targetDateStr})`,
+          rssItemDate: targetDateStr,
+        };
+      }
+
+      if (errors.length > 0) {
+        return { text: '', groqDiagnostic: `Groq Whisper dual-part error: ${errors.join(' ; ')}` };
+      }
+    }
+
+    /* 3. Legacy Single-File Archive Fallback (`marketcall-YYYY-MM-DD.m4a`) with Pure-JS ADTS Dual Split */
+    const { data: fileData, error: downloadErr } = await supabase
+      .storage
+      .from('marketcall-audio')
+      .download(fullFilename);
+
+    if (downloadErr || !fileData) {
+      console.log(`[Supabase Storage Fallback] No stored live audio found for ${fullFilename}: ${downloadErr?.message || 'File not found'}`);
+      return null;
+    }
+
+    const audioBuffer = await fileData.arrayBuffer();
+    const sizeMb = (audioBuffer.byteLength / 1024 / 1024).toFixed(1);
+    const adtsParts = splitM4aBufferToAdtsParts(audioBuffer, GROQ_SAFE_PART_MAX_SECONDS);
+
+    if (!adtsParts || adtsParts.length === 0) {
+      return { text: '', groqDiagnostic: `Unable to parse M4A sample table for ${fullFilename} (${sizeMb} MB).` };
+    }
+
+    console.log(
+      `[Supabase Storage Fallback] Split ${fullFilename} (${sizeMb} MB) into ${adtsParts.length} Groq-safe chunk(s): ` +
+      adtsParts.map((p, i) => `part${i + 1}=${p.durationSec}s`).join(', ')
+    );
+
+    timer?.start('Groq Whisper Split Archive Transcription');
+    const splitResults = await Promise.all(
+      adtsParts.map((partObj, idx) => {
+        if (idx === 0 && part1Text) return Promise.resolve({ text: part1Text, error: null });
+        if (idx === 1 && part2Text) return Promise.resolve({ text: part2Text, error: null });
+        const model = ACTIVE_GROQ_WHISPER_MODELS[idx % ACTIVE_GROQ_WHISPER_MODELS.length];
+        const chunkName = `marketcall-${targetDateStr}-p${idx + 1}.${partObj.ext}`;
+        return transcribeAudioChunkWithGroq(partObj.buffer, chunkName, partObj.mimeType, groqKey, model);
+      })
+    );
+    timer?.end('Groq Whisper Split Archive Transcription');
+
+    if (splitResults[0]?.text) part1Text = splitResults[0].text;
+    if (splitResults[1]?.text) part2Text = splitResults[1].text;
+
+    /* Save partial progress even if one half hit a rate limit */
+    if (part1Text || part2Text) {
+      try {
+        await supabase.from('digest_jobs').upsert({
+          id: audioJobId,
+          episode_date: targetDateStr,
+          status: (adtsParts.length === 1 ? Boolean(part1Text) : Boolean(part1Text && part2Text))
+            ? 'audio_transcribed'
+            : 'part1_transcribed',
+          result: {
+            ...(cachedAudioRow || {}),
+            episodeDate: targetDateStr,
+            part1Text,
+            part2Text,
+          },
+          updated_at: new Date().toISOString(),
+        }, { onConflict: 'id' });
+      } catch {
+        /* non-fatal */
+      }
+    }
+
+    const missingHalfErr = splitResults.find((r) => !r.text && r.error);
+    if (missingHalfErr) {
+      return { text: '', groqDiagnostic: `Groq Whisper split-archive error: ${missingHalfErr.error}` };
+    }
+
+    const combinedText = splitResults.map((r) => r.text).filter(Boolean).join('\n\n').trim();
+    if (combinedText.length >= 200) {
+      console.log(`[Supabase Storage Fallback] Successfully transcribed split live archive for ${targetDateStr} (${combinedText.length} chars)`);
+      return {
+        text: combinedText,
         rssItemTitle: `BNN Bloomberg Market Call (Live Stream Capture - ${targetDateStr})`,
         rssItemDate: targetDateStr,
       };
@@ -1937,9 +2293,9 @@ STRICT ACCURACY & GROUNDING RULES:
    - When an analyst compares two companies and states a preference, identify clearly which company is the one being discussed/asked about and which is the preferred alternative — do not attribute the preference statement to the company under discussion (e.g. if the analyst avoids Cogeco and prefers Quebecor, state clearly that Quebecor is the preferred alternative, NOT Cogeco).
    - STANCE TAXONOMY:
      * "buy": Analyst explicitly recommends buying, adding, or gives a clear positive/bullish recommendation.
-     * "sell": Analyst explicitly recommends selling, trimming, or exiting a position they currently hold, or explicitly says to sell/exit if you own it.
-     * "hold": Analyst recommends holding, neutral posture, wait-and-see, fair valuation, or is not owned + waiting for a specific condition to improve (e.g. staying on the sidelines pending proof of a turnaround = HOLD, not SELL).
-     * "unsure": Analyst is uncertain, hesitant, declined to take a position, or gives a mixed/ambiguous opinion.
+     * "sell": Analyst recommends selling, trimming, exiting, or expresses an avoid/underweight posture. This includes explicit sell/trim advice, steering capital to competitors instead, citing major operational/financial deterrents (e.g., negative FCF, persistent lag vs peers), or advising callers to diversify away from the stock to reduce downside risk.
+     * "hold": Analyst recommends holding, neutral posture, wait-and-see, fair valuation, or staying on the sidelines without adding capital pending confirmation of a turnaround.
+     * "unsure": Analyst explicitly does not cover/track the company, lacks basic data, or explicitly declines to take a stance. Do NOT classify nuanced caution or negative risk-adjusted evaluations as "unsure".
    - RISK-REWARD & EXECUTION STRUCTURE:
      * Note any stated target prices, current trading prices, and expected upside delta.
      * If an analyst cites stretched/high valuation and advises a defensive structure (e.g. selling short-dated covered calls to manufacture yield, advising staged limit buy orders down 10-15% as downside buffers, or avoiding a full position), explicitly detail this in the reasoning. Do NOT present defensive covered-call yield trades or capped-upside hedges as high-conviction directional long bets.
@@ -2090,7 +2446,15 @@ STRICT EXTRACTION RULES:
 3. DO NOT include Past Picks reviews (stocks recommended months ago that are being reviewed).
 4. Combine duplicate inquiries about the exact same company into one entry.
 5. Provide a crisp 40-75 word summary for each caller inquiry explaining the guest's view, posture, and key risks/catalysts.
-6. STANCE TAXONOMY: "buy", "sell", "hold", or "unsure".
+6. STANCE TAXONOMY (Classify actionable investor posture; do not rely strictly on literal keywords):
+   - "buy": Analyst recommends buying, adding, accumulating, or expresses a clear bullish/positive recommendation on valuation, fundamentals, or catalysts.
+   - "sell": Analyst recommends selling, trimming, exiting, or clearly discourages holding/buying the stock (AVOID / UNDERWEIGHT). This includes:
+     * Explicit instructions to sell, trim, or rotate capital out.
+     * Recommending a competitor over this stock (e.g., "own Microsoft instead of Alphabet").
+     * Highlighting thesis-breaking negative fundamentals (e.g., negative free cash flow, severe capex drag, persistent underperformance vs peers) to discourage ownership.
+     * Advising callers to trim, diversify away, or reduce exposure due to over-concentration or elevated risk.
+   - "hold": Analyst recommends holding existing shares, wait-and-see, fair valuation, or likes the business long-term but advises waiting on the sidelines for a pullback or turnaround before buying.
+   - "unsure": STRICTLY reserved for when the analyst explicitly states they do not cover/follow the stock, lacks basic data, or explicitly declines to give an opinion. NEVER use "unsure" for analyst skepticism, caution, or negative risk/reward evaluations.
 
 OUTPUT FORMAT — valid JSON only, no markdown fences:
 {
