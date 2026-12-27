@@ -813,8 +813,8 @@ export function splitM4aBufferToAdtsParts(arrayBuffer, maxPartSeconds = GROQ_SAF
     return {
       buffer: out.buffer.slice(out.byteOffset, out.byteOffset + writePos),
       durationSec: Number(((iEnd - iStart) / framesPerSec).toFixed(1)),
-      mimeType: 'audio/aac',
-      ext: 'aac',
+      mimeType: 'audio/mp4',
+      ext: 'm4a',
     };
   };
 
@@ -927,11 +927,14 @@ export async function fetchRssPodcastFallback(groqKey = '', timer, targetDate = 
                 }
 
                 /*
-                 * Always split >14MB (~20+ min) podcast MP3s into two equal halves (< 22MB and ~1,350s each)
-                 * and route Half 1 -> whisper-large-v3-turbo and Half 2 -> whisper-large-v3 so each model
-                 * stays ~450s safely below Groq's 1,800s/hr ASPH cap.
+                 * Always split >14MB (~20+ min) podcast MP3s into EXACTLY 2 equal halves (up to 24.5MB each,
+                 * safely under Groq's 25MB upload limit) so a 43-46MB (~2,780s) BNN episode yields
+                 * 2 chunks of ~1,390s each (NOT 3 chunks of ~926s, which would put 2 chunks = 1,852s
+                 * onto the same model and breach Groq's 1,800s/hr ASPH cap!).
+                 * Half 1 -> whisper-large-v3-turbo (~1,390s < 1,800s)
+                 * Half 2 -> whisper-large-v3       (~1,390s < 1,800s)
                  */
-                const MAX_CHUNK_BYTES = 21 * 1024 * 1024;
+                const MAX_CHUNK_BYTES = Math.floor(24.5 * 1024 * 1024);
                 const numChunks = audioBuffer.byteLength > 14 * 1024 * 1024
                   ? Math.max(2, Math.ceil(audioBuffer.byteLength / MAX_CHUNK_BYTES))
                   : 1;

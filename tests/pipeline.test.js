@@ -701,11 +701,11 @@ test('splitM4aBufferToAdtsParts splits >1-hour M4A container into two <= 1560s A
   assert.equal(shortParts[0].ext, 'm4a');
   assert.ok(shortParts[0].durationSec <= 1421);
 
-  // 2. Full 3,690s (61.5m) broadcast splits into 2 ADTS AAC parts each <= 1,560s
+  // 2. Full 3,690s (61.5m) broadcast splits into 2 ADTS streams with Groq-accepted .m4a extension, each <= 1,560s
   const longParts = splitM4aBufferToAdtsParts(buildMockM4a(3690), 1560);
   assert.equal(longParts.length, 2);
   for (const part of longParts) {
-    assert.equal(part.ext, 'aac');
+    assert.equal(part.ext, 'm4a');
     assert.ok(part.durationSec <= 1560.5, `Part duration ${part.durationSec}s must not exceed 1560s`);
     const bytes = new Uint8Array(part.buffer);
     assert.equal(bytes[0], 0xFF, 'ADTS syncword byte 0 must be 0xFF');
