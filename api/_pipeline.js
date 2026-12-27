@@ -1524,12 +1524,12 @@ export function extractAnalystFromYouTubeTitle(videoTitle, description = '') {
     if (words.length >= 2 && words.length <= 4) return candidate;
   }
 
-  // Pattern 1: "Market Call: Julian Klymochko on U.S. equities" or "MarketCall: Eric Nuttall's Top Picks"
-  const p1 = cleanTitle.match(/market\s*call\s*[:\-–—]\s*([^'":\-–—\d\(\)]+?)(?:\s+(?:on|'s|’s|takes|shares|talks|with|gives|top|picks|discusses|outlook)|$)/i);
+  // Pattern 1: "Market Call: Julian Klymochko on U.S. equities" or "Market Call: Javed Mirza’s outlook..."
+  const p1 = cleanTitle.match(/market\s*call\s*[:\-–—]\s*([^'"’:\-–—\d\(\)]+?)(?:['’]s?)?(?:\s+(?:on|'s|’s|takes|shares|talks|with|gives|top|picks|discusses|outlook)|$)/i);
   if (p1 && p1[1]) {
-    const candidate = p1[1].trim();
+    const candidate = p1[1].replace(/['’]s?$/i, '').trim();
     const words = candidate.split(/\s+/);
-    if (words.length >= 2 && words.length <= 4 && !/^(today|bnn|market|call|top|picks)$/i.test(words[0])) {
+    if (words.length >= 2 && words.length <= 4 && !/^(today|bnn|market|call|top|picks|christmas|special)$/i.test(words[0])) {
       return candidate;
     }
   }
@@ -1787,11 +1787,11 @@ export function resolveAnalystName(rawGuest, videoTitle = '', description = '', 
     return { name: 'BNN Bloomberg Guest', confidence: 'audio_only', disclaimer: null };
   }
 
-  const cleanedRaw = rawGuest.trim();
+  const cleanedRaw = rawGuest.replace(/['’]s$/i, '').trim();
 
   /* Priority 1: BNN article or RSS schedule-confirmed analyst name for targetDateStr */
   if (bnnArticleGuest && typeof bnnArticleGuest === 'string' && bnnArticleGuest.trim().length > 2) {
-    const verifiedName = bnnArticleGuest.trim();
+    const verifiedName = bnnArticleGuest.replace(/['’]s$/i, '').trim();
     console.log(`[resolveAnalystName] Using authoritative BNN schedule-confirmed analyst: "${verifiedName}" (Audio/LLM said: "${cleanedRaw}")`);
     return {
       name: verifiedName,
@@ -1928,9 +1928,25 @@ export function isCanadianMarketHoliday(dateStr) {
   const thanksgiving = getNthWeekdayOfMonth(year, 9, 1, 2);
   if (thanksgiving) holidays.add(toYMD(thanksgiving));
 
-  // Christmas (Dec 25) & Boxing Day (Dec 26)
-  holidays.add(toYMD(new Date(Date.UTC(year, 11, 25))));
-  holidays.add(toYMD(new Date(Date.UTC(year, 11, 26))));
+  // Christmas (Dec 25) & Boxing Day (Dec 26) with TSX weekend observance:
+  // - Dec 25 Fri / Dec 26 Sat -> Dec 25 & Mon Dec 28 observed (e.g. 2026-12-28)
+  // - Dec 25 Sat / Dec 26 Sun -> Mon Dec 27 & Tue Dec 28 observed
+  // - Dec 25 Sun / Dec 26 Mon -> Mon Dec 26 & Tue Dec 27 observed
+  const xmas = new Date(Date.UTC(year, 11, 25));
+  const xmasDow = xmas.getUTCDay();
+  if (xmasDow === 5) {
+    holidays.add(toYMD(xmas));
+    holidays.add(toYMD(new Date(Date.UTC(year, 11, 28))));
+  } else if (xmasDow === 6) {
+    holidays.add(toYMD(new Date(Date.UTC(year, 11, 27))));
+    holidays.add(toYMD(new Date(Date.UTC(year, 11, 28))));
+  } else if (xmasDow === 0) {
+    holidays.add(toYMD(new Date(Date.UTC(year, 11, 26))));
+    holidays.add(toYMD(new Date(Date.UTC(year, 11, 27))));
+  } else {
+    holidays.add(toYMD(xmas));
+    holidays.add(toYMD(new Date(Date.UTC(year, 11, 26))));
+  }
 
   return holidays.has(dateStr);
 }

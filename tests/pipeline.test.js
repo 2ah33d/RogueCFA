@@ -126,6 +126,8 @@ test('extractAnalystFromYouTubeTitle extracts guest from Market Outlook and poss
   assert.equal(extractAnalystFromYouTubeTitle('Keith Richards\' Market Outlook: Technical Analysis (Aug. 17, 2026)'), 'Keith Richards');
   assert.equal(extractAnalystFromYouTubeTitle('Chris Blumas\' Market Outlook: North American Large Caps (Aug. 12, 2026)'), 'Chris Blumas');
   assert.equal(extractAnalystFromYouTubeTitle('Christine Poole\'s Market Outlook: Canadian Dividend Stocks (Aug. 11, 2026)'), 'Christine Poole');
+  assert.equal(extractAnalystFromYouTubeTitle('Market Call: Javed Mirza’s outlook on Technical Analysis (Dec. 24, 2026)'), 'Javed Mirza');
+  assert.equal(extractAnalystFromYouTubeTitle('Market Call: Brian Madden’s outlook on North American Stocks (Dec. 18, 2026)'), 'Brian Madden');
 });
 
 test('findMatchingYtVideo matches Market Outlook titles with target date', async () => {
@@ -341,6 +343,8 @@ test('isCanadianMarketHoliday accurately identifies TSX exchange holidays and no
   const { isCanadianMarketHoliday } = await import('../api/_pipeline.js');
 
   assert.equal(isCanadianMarketHoliday('2026-10-12'), true, '2026-10-12 is Canadian Thanksgiving');
+  assert.equal(isCanadianMarketHoliday('2026-12-25'), true, '2026-12-25 is Christmas Day');
+  assert.equal(isCanadianMarketHoliday('2026-12-28'), true, '2026-12-28 is Boxing Day Observed (Dec 26 Saturday -> Mon Dec 28)');
   assert.equal(isCanadianMarketHoliday('2026-09-07'), true, '2026-09-07 is Labour Day');
   assert.equal(isCanadianMarketHoliday('2026-07-01'), true, '2026-07-01 is Canada Day');
   assert.equal(isCanadianMarketHoliday('2026-10-06'), false, '2026-10-06 is a normal trading Tuesday');

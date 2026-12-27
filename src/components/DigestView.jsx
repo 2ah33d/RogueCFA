@@ -399,10 +399,14 @@ export default function DigestView({ isAdmin = false, onOpenAdmin, onAdminExpire
             setAvailableAudioDates(histData.availableAudioDates);
           }
 
+          const adminToken = localStorage.getItem('roguefa_admin_token') || '';
+          const ggHeaders = { 'Content-Type': 'application/json' };
+          if (adminToken) ggHeaders['Authorization'] = `Bearer ${adminToken}`;
+
           fetch('/api/goldengoose', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ windowDays: 7, llmKey, provider, force: true }),
+            headers: ggHeaders,
+            body: JSON.stringify({ windowDays: 7, llmKey, provider, force: Boolean(adminToken || llmKey) }),
           })
             .then((res) => (res.ok ? res.json() : null))
             .then((ggData) => {

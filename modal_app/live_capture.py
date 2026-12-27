@@ -228,8 +228,20 @@ def is_canadian_market_holiday(date_str: str) -> bool:
     thanksgiving = get_nth_weekday_of_month(year, 10, 0, 2)  # Thanksgiving (2nd Mon in Oct)
     if thanksgiving:
         holidays.add(thanksgiving)
-    holidays.add(datetime.date(year, 12, 25))  # Christmas Day
-    holidays.add(datetime.date(year, 12, 26))  # Boxing Day
+    xmas = datetime.date(year, 12, 25)
+    xmas_wd = xmas.weekday()  # 0=Mon ... 4=Fri, 5=Sat, 6=Sun
+    if xmas_wd == 4:  # Friday -> Boxing Day (Sat Dec 26) observed Monday Dec 28
+        holidays.add(xmas)
+        holidays.add(datetime.date(year, 12, 28))
+    elif xmas_wd == 5:  # Saturday -> Christmas & Boxing Day observed Mon Dec 27 & Tue Dec 28
+        holidays.add(datetime.date(year, 12, 27))
+        holidays.add(datetime.date(year, 12, 28))
+    elif xmas_wd == 6:  # Sunday -> Christmas & Boxing Day observed Mon Dec 26 & Tue Dec 27
+        holidays.add(datetime.date(year, 12, 26))
+        holidays.add(datetime.date(year, 12, 27))
+    else:
+        holidays.add(xmas)
+        holidays.add(datetime.date(year, 12, 26))
     return d in holidays
 
 

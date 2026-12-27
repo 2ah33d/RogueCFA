@@ -427,65 +427,67 @@ export default async function handler(req, res) {
       console.warn('[api/ingest] Supabase upsert error:', dbErr.message);
     }
 
-    /* ── Step 7: Passive & Cold-Start Track Record Ingestion ── */
+    /* ── Step 7: Passive & Cold-Start Track Record Ingestion (awaited per Vercel serverless lifecycle rules) ── */
     if (digest.guest && !digest.isRebroadcast) {
-      (async () => {
-        try {
-          const { normalizeAnalystName } = await import('./_bnnScraper.js');
-          const cleanGuest = normalizeAnalystName(digest.guest);
+      try {
+        const { normalizeAnalystName } = await import('./_bnnScraper.js');
+        const cleanGuest = normalizeAnalystName(digest.guest);
 
-          const picksList = Array.isArray(digest.picks)
-            ? digest.picks
-            : Array.isArray(digest.top_picks)
-              ? digest.top_picks
-              : [];
+        const picksList = Array.isArray(digest.picks)
+          ? digest.picks
+          : Array.isArray(digest.top_picks)
+            ? digest.top_picks
+            : [];
 
-          if (picksList.length > 0) {
-            const digestRows = picksList.map((p) => ({
-              analyst_name: cleanGuest,
-              ticker: (p.ticker || '').trim().toUpperCase(),
-              company_name: p.companyName || p.company_name || p.name || p.ticker,
-              pick_publish_date: todayStr,
-              then_price: typeof p.thenPrice === 'number' ? p.thenPrice : typeof p.price === 'number' ? p.price : 100,
-              now_price: typeof p.nowPrice === 'number' ? p.nowPrice : typeof p.price === 'number' ? p.price : 100,
-              total_return_pct: typeof p.returnPct === 'number' ? p.returnPct : 0,
-              source_article_url: 'https://www.bnnbloomberg.ca/video/shows/market-call/',
-            })).filter((r) => r.ticker && r.analyst_name);
+        if (picksList.length > 0) {
+          const digestRows = picksList.map((p) => ({
+            analyst_name: cleanGuest,
+            ticker: (p.ticker || '').trim().toUpperCase(),
+            company_name: p.companyName || p.company_name || p.name || p.ticker,
+            pick_publish_date: todayStr,
+            then_price: typeof p.thenPrice === 'number' ? p.thenPrice : typeof p.price === 'number' ? p.price : 100,
+            now_price: typeof p.nowPrice === 'number' ? p.nowPrice : typeof p.price === 'number' ? p.price : 100,
+            total_return_pct: typeof p.returnPct === 'number' ? p.returnPct : 0,
+            source_article_url: 'https://www.bnnbloomberg.ca/video/shows/market-call/',
+          })).filter((r) => r.ticker && r.analyst_name);
 
-            if (digestRows.length > 0) {
-              await supabase.from('analyst_track_record').upsert(digestRows, {
-                onConflict: 'analyst_name, ticker, pick_publish_date',
-                ignoreDuplicates: true,
-              });
-              console.log(`[api/ingest] Live capture inserted ${digestRows.length} track record picks for ${cleanGuest}`);
-            }
-          }
-
-          /* Cold-Start Capture */
-          const { count: existingCount } = await supabase
-            .from('analyst_track_record')
-            .select('id', { count: 'exact', head: true })
-            .ilike('analyst_name', `%${cleanGuest}%`);
-
-          if (!existingCount || existingCount < 10) {
-            console.log(`[api/ingest] Cold-start triggered for analyst "${cleanGuest}" (count: ${existingCount || 0})`);
-            const protocol = req.headers['x-forwarded-proto'] || 'https';
-            const host = req.headers.host || 'roguefa.vercel.app';
-            const coldstartUrl = `${protocol}://${host}/api/analyst-record?action=coldstart`;
-
-            fetch(coldstartUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ analyst: cleanGuest }),
-              signal: AbortSignal.timeout(15000),
-            }).catch((csErr) => {
-              console.warn('[api/ingest] Cold-start trigger fetch warning:', csErr.message);
+          if (digestRows.length > 0) {
+            await supabase.from('analyst_track_record').upsert(digestRows, {
+              onConflict: 'analyst_name, ticker, pick_publish_date',
+              ignoreDuplicates: true,
             });
+            console.log(`[api/ingest] Live capture inserted ${digestRows.length} track record picks for ${cleanGuest}`);
           }
-        } catch (trackErr) {
-          console.warn('[api/ingest] Track record ingestion warning:', trackErr.message);
         }
-      })();
+
+        const { count: existingCount } = await supabase
+          .from('analyst_track_record')
+          .select('id', { count: 'exact', head: true })
+          .ilike('analyst_name', `%${cleanGuest}%`);
+
+        if (!existingCount || existingCount < 10) {
+          console.log(`[api/ingest] Cold-start triggered for analyst "${cleanGuest}" (count: ${existingCount || 0})`);
+          const protocol = req.headers['x-forwarded-proto'] || 'https';
+          const host = req.headers.host || 'roguefa.vercel.app';
+          const coldstartUrl = `${protocol}://${host}/api/analyst-record?action=coldstart`;
+
+          const csPromise = fetch(coldstartUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ analyst: cleanGuest }),
+            signal: AbortSignal.timeout(15000),
+          }).catch((csErr) => {
+            console.warn('[api/ingest] Cold-start trigger fetch warning:', csErr.message);
+          });
+          if (typeof waitUntil === 'function') {
+            waitUntil(csPromise);
+          } else {
+            await csPromise;
+          }
+        }
+      } catch (trackErr) {
+        console.warn('[api/ingest] Track record ingestion warning:', trackErr.message);
+      }
     }
 
     return res.status(200).json({

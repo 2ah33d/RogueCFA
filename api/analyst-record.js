@@ -318,7 +318,7 @@ async function handleColdstart(req, res) {
       .select('id', { count: 'exact', head: true })
       .ilike('analyst_name', `%${cleanName}%`);
 
-    if (!countErr && existingCount && existingCount > 0) {
+    if (!countErr && existingCount && existingCount >= 10) {
       return res.status(200).json({
         status: 'already_exists',
         analyst: cleanName,
